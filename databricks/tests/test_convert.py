@@ -15,10 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import pytest
 import yaml
 from conftest import assert_golden, fixture, warnings_of
 
 from ossie_databricks import convert_ossie_model_from_databricks, convert_ossie_model_to_databricks
+from ossie_databricks.result import WarningCode
 
 
 def test_to_databricks_is_a_no_op():
@@ -95,4 +97,76 @@ def test_sql_takes_precedence_over_an_ossie_dialect_entry():
 def test_from_databricks_keeps_a_portable_model():
     result = convert_ossie_model_from_databricks(fixture("sources.ossie.yaml"))
     assert yaml.safe_load(result.value) == yaml.safe_load(fixture("sources.ossie.yaml"))
+    assert result.warnings == []
+
+
+@pytest.mark.parametrize(
+    "dialects", [("DATABRICKS_SQL",), ("SNOWFLAKE",), ("CUSTOM_SQL", "SNOWFLAKE")]
+)
+def test_from_databricks_reports_entries_it_cannot_read(dialects):
+    """A schema-valid dialect name must not silently leave the portable expression missing."""
+    def expression(sql):
+        return {
+            "nonportable_dialects": [
+                {"dialect": dialect, "expression": sql} for dialect in dialects
+            ]
+        }
+
+    model = {
+        "version": "0.3.0.dev0",
+        "name": "missing_portable",
+        "datasets": [{
+            "name": "f", "source": "physical_fact",
+            "fields": [{"name": "x", "expression": expression("x")}],
+            "metrics": [{"name": "total", "expression": expression("SUM(x)")}],
+        }],
+        "metrics": [{"name": "grand_total", "expression": expression("SUM(f.x)")}],
+    }
+    result = convert_ossie_model_from_databricks(model)
+    assert yaml.safe_load(result.value) == model
+    assert len(result.warnings) == 3
+    assert {warning.path for warning in result.warnings} == {
+        "datasets[f].fields[x]", "datasets[f].metrics[total]", "metrics[grand_total]",
+    }
+    for warning in result.warnings:
+        assert warning.code == WarningCode.PORTABLE_EXPRESSION_MISSING
+        assert all(dialect in warning.message for dialect in dialects)
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_from_databricks_does_not_warn_for_unused_unknown_entry(portable):
+    expression = {
+        "nonportable_dialects": [{"dialect": "DATABRICKS_SQL", "expression": "unread_text"}],
+    }
+    if portable:
+        expression["sql"] = "x"
+    else:
+        expression["nonportable_dialects"].append({"dialect": "DATABRICKS", "expression": "x"})
+    model = {
+        "version": "0.3.0.dev0", "name": "has_portable",
+        "datasets": [{"name": "f", "source": "physical_fact",
+                      "fields": [{"name": "x", "expression": expression}]}],
+    }
+    result = convert_ossie_model_from_databricks(model)
+    assert result.warnings == []
+    converted = yaml.safe_load(result.value)["datasets"][0]["fields"][0]["expression"]
+    assert converted["sql"] == "x"
+    assert converted["nonportable_dialects"] == expression["nonportable_dialects"]
+
+
+@pytest.mark.parametrize("unknown_entry", [False, True])
+@pytest.mark.parametrize("dialect", ["OSSIE_SQL_2026", "ANSI_SQL"])
+def test_from_databricks_keeps_an_existing_portable_dialect_entry(unknown_entry, dialect):
+    """A portable dialect entry supplies a form without being copied to `sql`."""
+    entries = [{"dialect": dialect, "expression": "x"}]
+    if unknown_entry:
+        entries.insert(0, {"dialect": "DATABRICKS_SQL", "expression": "unread_text"})
+    model = {
+        "version": "0.3.0.dev0", "name": "has_portable_entry",
+        "datasets": [{"name": "f", "source": "physical_fact", "fields": [
+            {"name": "x", "expression": {"nonportable_dialects": entries}},
+        ]}],
+    }
+    result = convert_ossie_model_from_databricks(model)
+    assert yaml.safe_load(result.value) == model
     assert result.warnings == []

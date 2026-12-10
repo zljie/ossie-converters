@@ -76,7 +76,20 @@ def _fill(owner: dict[str, Any], path: str, dataset_metric: bool, result: Result
     expression = owner["expression"]
     entries = list(expression.get("nonportable_dialects") or [])
     text = next((e["expression"] for e in entries if e["dialect"] == DATABRICKS), None)
-    if expression.get("sql") or text is None:
+    if expression.get("sql"):
+        return
+    if text is None:
+        # This entry already carries a portable form. Keep it as authored;
+        # from-databricks does not move another dialect entry into `sql`.
+        if any(entry["dialect"] in (OSSIE, "ANSI_SQL") for entry in entries):
+            return
+        dialects = ", ".join(dict.fromkeys(entry["dialect"] for entry in entries))
+        result.warn(
+            WarningCode.PORTABLE_EXPRESSION_MISSING,
+            path,
+            f"no {DATABRICKS} entry and no sql; "
+            f"the available dialects ({dialects or 'none'}) are not read by from-databricks",
+        )
         return
     try:
         tree = parse(text, DATABRICKS)

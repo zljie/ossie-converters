@@ -215,7 +215,10 @@ of warnings. The CLI writes each warning to stderr as `[CODE] at <path>: <messag
 - `from-databricks` keeps an existing `sql`. Without one, `sql` is the translation of the
   `DATABRICKS` entry. Each entry of `nonportable_dialects` stays as it is. When the entry has
   no verified translation, the expression stays as it is, with the warning
-  `PORTABLE_EXPRESSION_MISSING`.
+  `PORTABLE_EXPRESSION_MISSING`. The same warning is emitted when neither `sql` nor a
+  `DATABRICKS` entry is present and no `OSSIE_SQL_2026` or `ANSI_SQL` entry already supplies
+  a portable form, naming the available dialects. Other dialect entries are retained
+  without being interpreted as Databricks SQL.
 
 ## Expression translation
 
