@@ -1974,6 +1974,53 @@ class TestOssieToMSIRoundTrip:
 class TestJoinedFilterConditions:
     """Conditions on a related dataset become MetricFlow filters through the relationship's entity."""
 
+    def test_joined_filter_preserves_token_like_string_literals(self) -> None:
+        condition = "customers.region = 'ossie_ref_0' OR customers.region = 'ossie_ref_1'"
+        doc = self._doc(f"SUM(CASE WHEN {condition} THEN orders.amount END)")
+        result, metric = self._converted(doc)
+
+        assert metric is not None
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('customer_id__region') }} = 'ossie_ref_0' OR "
+            "{{ Dimension('customer_id__region') }} = 'ossie_ref_1'"
+        ]
+        returned = MSIToOssieConverter().convert(result.output).output
+        expression = returned.metrics[0].expression
+        text = expression.sql or expression.nonportable_dialects[0].expression
+        assert {literal.this for literal in sqlglot.parse_one(text).find_all(sqlglot.exp.Literal)} == {
+            "ossie_ref_0", "ossie_ref_1"
+        }
+
+    def test_joined_filter_handles_more_than_ten_references(self) -> None:
+        condition = " OR ".join(f"customers.region = 'region_{index}'" for index in range(11))
+        _, metric = self._converted(self._doc(f"SUM(CASE WHEN {condition} THEN orders.amount END)"))
+
+        assert metric is not None
+        expected = " OR ".join(
+            "{{ Dimension('customer_id__region') }} = 'region_%s'" % index for index in range(11)
+        )
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [expected]
+
+    def test_joined_filter_follows_equivalent_reverse_one_to_many(self) -> None:
+        doc = self._doc("SUM(CASE WHEN customers.region = 'EMEA' THEN orders.amount END)")
+        doc.relationships[0] = doc.relationships[0].model_copy(update={
+            "from_dataset": "customers", "to": "orders",
+            "cardinality": OssieCardinality.ONE_TO_MANY,
+        })
+        result, metric = self._converted(doc)
+
+        assert metric is not None
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('customer_id__region') }} = 'EMEA'"
+        ]
+        returned = MSIToOssieConverter().convert(result.output).output
+        assert len(returned.metrics) == 1
+        expression = returned.metrics[0].expression
+        text = expression.sql or expression.nonportable_dialects[0].expression
+        assert text == (
+            "SUM(CASE WHEN customers.region = 'EMEA' THEN orders.amount END)"
+        )
+
     @staticmethod
     def _doc(
         expression: str,

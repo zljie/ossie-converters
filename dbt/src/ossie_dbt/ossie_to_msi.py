@@ -283,8 +283,13 @@ class OssieToMSIConverter:
         )
         entity_to = {}
         for relationship in getattr(self, "_relationships", []):
-            if relationship.from_dataset == main and len(relationship.from_columns) == 1:
-                entity_to.setdefault(relationship.to, []).append(relationship.from_columns[0])
+            foreign_dataset, target = relationship.from_dataset, relationship.to
+            foreign_columns = relationship.from_columns
+            if relationship.cardinality is OssieCardinality.ONE_TO_MANY:
+                foreign_dataset, target = relationship.to, relationship.from_dataset
+                foreign_columns = relationship.to_columns
+            if foreign_dataset == main and len(foreign_columns) == 1:
+                entity_to.setdefault(target, []).append(foreign_columns[0])
 
         def conjuncts(node: exp.Expression) -> List[exp.Expression]:
             node = node.unnest()
@@ -301,7 +306,6 @@ class OssieToMSIConverter:
                 continue
             # Held in a parenthesis so a condition that is a bare column can be replaced too.
             holder = exp.Paren(this=conjunct.copy())
-            references: Dict[str, str] = {}
             for column in list(holder.find_all(exp.Column)):
                 if column.table == main:
                     if agg_time and column.name == agg_time:
@@ -322,13 +326,10 @@ class OssieToMSIConverter:
                     )
                 else:
                     return None
-                token = f"ossie_ref_{len(references)}"
-                references[token] = reference
-                column.replace(exp.column(token))
-            sql = holder.this.sql(dialect=dialect)
-            for token, reference in references.items():
-                sql = sql.replace(token, reference)
-            templates.append(sql)
+                # Emit the template only at this reference node. A global text
+                # replacement would also rewrite matching string literals.
+                column.replace(exp.Var(this=reference))
+            templates.append(holder.this.sql(dialect=dialect))
         if not templates:
             return None
         if local:
