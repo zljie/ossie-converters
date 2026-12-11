@@ -45,6 +45,7 @@ from ossie_dbt.converter_issues import ConverterIssue, ConverterIssueType, Conve
 from ossie_dbt.expression_utils import _is_constant_expr, column_span, is_portable_sql, replace_columns_in_sql
 from ossie_dbt.filter_utils import _collect_filter_templates, _render_metric_filter
 from ossie_dbt.ratio_helpers import unchanged_ratio_helpers
+from ossie_dbt.metric_origins import unchanged_origins, without_origin_meta
 
 from metricflow_semantic_interfaces.enum_extension import assert_values_exhausted
 from metricflow_semantic_interfaces.implementations.semantic_manifest import PydanticSemanticManifest
@@ -170,6 +171,10 @@ class AmbiguousDerivedReferenceError(Exception):
     """
 
 
+class UnsupportedDerivedExpressionError(Exception):
+    """A DERIVED expression cannot be parsed into safe input-reference spans."""
+
+
 class MSIToOssieConverter:
     """Converts an MSI SemanticManifest into an Ossie Document.
 
@@ -183,9 +188,12 @@ class MSIToOssieConverter:
     def convert(
         self, manifest: PydanticSemanticManifest, ossie_model_name: str = "semantic_model"
     ) -> ConverterResult[OssieSemanticModel]:
+        origins, stale_origins = unchanged_origins(manifest)
         helper_families = unchanged_ratio_helpers(manifest.metrics, manifest.saved_queries)
         manifest = PydanticSemanticManifestTransformer.transform(manifest)
-        issues: List[ConverterIssue] = []
+        issues: List[ConverterIssue] = [
+            ConverterIssue(ConverterIssueType.METRIC_ORIGIN_NOT_RESTORED, name) for name in stale_origins
+        ]
 
         datasets = [self._convert_semantic_model(sm) for sm in manifest.semantic_models]
         if not datasets:
@@ -255,6 +263,11 @@ class MSIToOssieConverter:
                     )
                 )
                 continue
+            except UnsupportedDerivedExpressionError:
+                issues.append(
+                    ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, metric.name)
+                )
+                continue
             leaf_bindings = self._leaf_time_bindings(metric, metric_index, model_defaults)
             agg_time_extension = None
             resolved = {binding or default for binding, default in leaf_bindings if binding or default}
@@ -306,12 +319,38 @@ class MSIToOssieConverter:
                 helpers.update(names)
         ossie_metrics = [metric for metric in ossie_metrics if metric.name not in helpers]
 
+        # Native conversion above remains authoritative. Restore an authored
+        # scope only after its unchanged native family has converted loss-free.
+        restorable = {
+            name: marker for name, marker in origins.items()
+            if name in exported and not (set(marker["family"]) & lossy)
+        }
+        for name, marker in list(restorable.items()):
+            if any(dependency not in restorable for dependency in marker["dependencies"]):
+                restorable.pop(name)
+        for name in origins.keys() - restorable.keys():
+            issues.append(ConverterIssue(ConverterIssueType.METRIC_ORIGIN_NOT_RESTORED, name))
+        scoped_metrics = {dataset.name: [] for dataset in datasets}
+        restored_metrics = []
+        for metric in ossie_metrics:
+            marker = restorable.get(metric.name)
+            if marker is None:
+                restored_metrics.append(metric)
+                continue
+            original = OssieMetric.model_validate(marker["metric"])
+            if marker["dataset"] is None:
+                restored_metrics.append(original)
+            else:
+                scoped_metrics[marker["dataset"]].append(original)
+        ossie_metrics = restored_metrics
+
         # Metric conversion can accumulate new fields. Copy the frozen datasets
         # that need those fields before exporting them.
         datasets_with_metric_fields = [
-            dataset.model_copy(update={"fields": fields_by_dataset[dataset.name]})
-            if len(fields_by_dataset[dataset.name]) > len(dataset.fields or [])
-            else dataset
+            dataset.model_copy(update={
+                "fields": fields_by_dataset[dataset.name] or None,
+                "metrics": scoped_metrics[dataset.name] or None,
+            })
             for dataset in datasets
         ]
 
@@ -426,12 +465,15 @@ class MSIToOssieConverter:
         """
         if config is None or not config.meta:
             return None
+        meta = without_origin_meta(config.meta)
+        if not meta:
+            return None
         # YAML-parsed meta can hold datetime.date, which extension data rejects.
         # The JSON round trip with default=str keeps those values as strings.
         return [
             OssieNonportableExtension(
                 vendor_name=OssieVendor.DBT.value,
-                data=json.loads(json.dumps({"meta": config.meta}, default=str)),
+                data=json.loads(json.dumps({"meta": meta}, default=str)),
             )
         ]
 
@@ -785,12 +827,12 @@ class MSIToOssieConverter:
 
         Compound sub-expressions (DERIVED/RATIO) are wrapped in parentheses to preserve operator precedence.
 
-        All references are substituted in a single pass. Substituting them one at a
+        Only unqualified column references are substituted, in a single pass over
+        their original source spans. Literals, comments, and function names remain
+        intact. Substituting references one at a
         time would re-scan text inserted by an earlier reference, so a metric named
         after a column appearing in an already-inlined expression would be expanded
-        twice. The replacement is a callback rather than a string so that backslashes
-        in the resolved SQL (e.g. from a `LIKE 'a\\b'` filter) are inserted verbatim
-        instead of being interpreted as `re.sub` template escapes.
+        twice. Resolved SQL (including backslashes in filters) is inserted verbatim.
 
         Listing the same input metric twice under one reference raises
         :class:`AmbiguousDerivedReferenceError` when the expression uses that reference
@@ -820,24 +862,33 @@ class MSIToOssieConverter:
         if not resolutions:
             return expr
 
-        # The `\b` anchors already stop a short reference from matching inside a
-        # longer identifier; sorting by length (then name) keeps the alternation order stable
-        # and independent of the order metrics happen to be declared in.
-        pattern = re.compile(
-            r"\b(" + "|".join(re.escape(ref) for ref in sorted(resolutions, key=lambda ref: (-len(ref), ref))) + r")\b"
-        )
-
-        # Only a reference the expression actually uses can be ambiguous; one that is
-        # listed but never substituted has no bearing on the result.
-        for ref in sorted(set(pattern.findall(expr))):
+        try:
+            statements = sqlglot.parse(expr, read=self._sql_reader())
+        except SqlglotError as error:
+            raise UnsupportedDerivedExpressionError(metric.name) from error
+        if len(statements) != 1 or statements[0] is None:
+            raise UnsupportedDerivedExpressionError(metric.name)
+        replacements: dict[tuple[int, int], str] = {}
+        for column in statements[0].find_all(exp.Column):
+            # Input aliases are global metric names, not qualified physical fields.
+            if len(column.parts) != 1 or column.name not in resolutions:
+                continue
+            ref = column.name
+            # A name appearing only inside a literal or comment cannot be ambiguous.
             if len(resolutions[ref]) > 1:
                 raise AmbiguousDerivedReferenceError(
                     "DERIVED metric references an input metric that is listed more than once with "
                     "differing resolutions, making the reference ambiguous; give each occurrence a "
                     f"distinct alias: metric_name={metric.name!r}, reference={ref!r}"
                 )
-
-        return pattern.sub(lambda match: resolutions[match.group(0)][0], expr)
+            span = column_span(column)
+            if span is None:
+                raise UnsupportedDerivedExpressionError(metric.name)
+            replacements[span] = resolutions[ref][0]
+        try:
+            return replace_columns_in_sql(expr, replacements)
+        except ValueError as error:
+            raise UnsupportedDerivedExpressionError(metric.name) from error
 
     @staticmethod
     def _build_entity_index(

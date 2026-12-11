@@ -216,6 +216,7 @@ def _ossie_dataset(
     unique_keys: list[list[str]] | None = None,
     description: str | None = None,
     nonportable_extensions: list[OssieNonportableExtension] | None = None,
+    metrics: list[OssieMetric] | None = None,
 ) -> OssieDataset:
     return OssieDataset(
         name=name,
@@ -227,6 +228,7 @@ def _ossie_dataset(
         nonportable_extensions=(
             nonportable_extensions if nonportable_extensions is not None else [_DBT_DEFAULT_TIME_EXTENSION]
         ),
+        metrics=metrics,
     )
 
 
