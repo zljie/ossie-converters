@@ -115,6 +115,14 @@ def check(model: Mapping[str, Any], what: str) -> None:
         raise ConversionError(f"{what} is not a valid Ossie model:\n  " + "\n  ".join(errors))
 
 
+def has_readable_sql_fallback(member: dict[str, Any]) -> bool:
+    """Use Core's expression reader, which excludes opaque tags after #868."""
+    return any(
+        expression.dialect in ("ANSI_SQL", "OSSIE_SQL_2026")
+        for expression in _validator().read_expressions(member, "field")
+    )
+
+
 def sql_expression_tree(text: str, dialect: str) -> exp.Expression | None:
     """Parse only SQL dialects understood by the Ossie validator."""
     module = _validator()
