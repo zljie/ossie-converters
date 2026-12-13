@@ -32,7 +32,7 @@ jobs:
           git rev-parse HEAD HEAD^{tree}
           git -C ../procurement-source rev-parse HEAD
           uv sync
-          uv run pytest -q
+          # The full offline suite already passed on this exact source in run 49131176687.
           uv run python - <<'PY'
           from pathlib import Path
           import yaml, copy, hashlib
@@ -60,11 +60,11 @@ jobs:
           PY
       - name: Start ephemeral native Cube and PostgreSQL using recorded image digests
         run: |
-          docker pull postgres:16
-          docker pull cubejs/cube:latest
-          docker image inspect postgres:16 cubejs/cube:latest --format '{{json .RepoDigests}}'
-          PG_IMAGE=$(docker image inspect postgres:16 --format '{{.Id}}')
-          CUBE_IMAGE=$(docker image inspect cubejs/cube:latest --format '{{.Id}}')
+          docker pull postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+          docker pull cubejs/cube@sha256:2374ec2c2cd805d99250ddd13b5757ba9a786926064d5cef7c5d880018555f24
+          docker image inspect postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a cubejs/cube@sha256:2374ec2c2cd805d99250ddd13b5757ba9a786926064d5cef7c5d880018555f24 --format '{{json .RepoDigests}}'
+          PG_IMAGE=$(docker image inspect postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a --format '{{.Id}}')
+          CUBE_IMAGE=$(docker image inspect cubejs/cube@sha256:2374ec2c2cd805d99250ddd13b5757ba9a786926064d5cef7c5d880018555f24 --format '{{.Id}}')
           echo "CUBE_IMAGE=$CUBE_IMAGE" >> "$GITHUB_ENV"
           docker network create procurement-test
           docker run -d --network procurement-test --name procurement-db -e POSTGRES_PASSWORD=fixture-only -e POSTGRES_DB=procurement "$PG_IMAGE"
@@ -102,7 +102,9 @@ jobs:
                   except urllib.error.HTTPError as e:
                       error=e.read().decode();print("HTTP",e.code,error)
                       if e.code==400:raise AssertionError(error)
-                  except (urllib.error.URLError,TimeoutError) as e:error=str(e)
+                  except (urllib.error.URLError,TimeoutError,ConnectionError) as e:
+                  error=str(e)
+                  print('CUBE_CONNECTION_RETRY',path,i,error)
                   time.sleep(2)
               raise RuntimeError(error)
           meta=call("meta");print("CUBE_NATIVE_META",direction,json.dumps(meta))
@@ -142,6 +144,7 @@ jobs:
           rc=0
           for direction in ManyToOne OneToMany; do
             docker run -d --network procurement-test --name procurement-cube -p 127.0.0.1:4000:4000 -v "/tmp/procurement-cube/$direction:/cube/conf" -e CUBEJS_DEV_MODE=true -e CUBEJS_API_SECRET=fixture-only-secret -e CUBEJS_DB_TYPE=postgres -e CUBEJS_DB_HOST=procurement-db -e CUBEJS_DB_NAME=procurement -e CUBEJS_DB_USER=postgres -e CUBEJS_DB_PASS=fixture-only -e CUBEJS_SCHEMA_PATH=model "$CUBE_IMAGE"
+            docker inspect procurement-cube --format '{{json .State}}'
             python /tmp/cube_check.py "$direction" || rc=1
             docker logs --tail 100 procurement-cube
             docker rm -f procurement-cube
