@@ -1,0 +1,107 @@
+name: Procurement interop qualification
+on:
+  push:
+    branches: [ci/interop-qualification-20261213]
+permissions:
+  contents: read
+jobs:
+  dbt-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 509d9c3f41a4b86055fab546ab2455eb59ccaa2c
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Merge candidates without changing the author branches
+        run: |
+          git config user.name "Ossie fork verification"
+          git config user.email "verification@example.invalid"
+          git fetch --no-tags origin 41806c4787fa25a50a87fd2457bcb1b329806030 46902e933697ff99194e1b197d01dd10b76f3936
+          for sha in 41806c4787fa25a50a87fd2457bcb1b329806030 46902e933697ff99194e1b197d01dd10b76f3936; do
+            if ! git merge --no-edit "$sha"; then
+              git status --short
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+          done
+          git rev-parse HEAD HEAD^{tree}
+          git -C ossie rev-parse HEAD
+      - name: Full dbt tests
+        working-directory: dbt
+        run: |
+          uv sync
+          uv run pytest
+  shacl-current-pin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 509d9c3f41a4b86055fab546ab2455eb59ccaa2c
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: SHACL actual converter tests after #493
+        working-directory: shacl
+        run: |
+          git -C ../ossie rev-parse HEAD
+          uv sync
+          uv run pytest
+  ontology-migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 509d9c3f41a4b86055fab546ab2455eb59ccaa2c
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Combine current community implementations
+        run: |
+          git config user.name "Ossie fork verification"
+          git config user.email "verification@example.invalid"
+          for sha in f5b7d0576eb3594e649fa5ea16fec565ecd56fd5 d825c0aa780d0eb3f30e26fbbfa9b569d63c3baa 6eb5280758047741c4beb15a9333ca4ebe97c7ff; do
+            git fetch --no-tags https://github.com/apache/ossie-converters.git "$sha"
+            if ! git merge --no-edit "$sha"; then
+              git status --short
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+          done
+          git rev-parse HEAD HEAD^{tree}
+          git -C ossie fetch --no-tags https://github.com/apache/ossie.git ba526df64bb16ef8e18f72e4f60b20366a0f7572
+          git -C ossie checkout --detach ba526df64bb16ef8e18f72e4f60b20366a0f7572
+          git -C ossie rev-parse HEAD
+      - name: Ontology roundtrip tests
+        working-directory: ontology
+        run: |
+          uv sync
+          uv run pytest
+      - name: SHACL migration tests
+        if: success() || failure()
+        working-directory: shacl
+        run: |
+          uv sync
+          uv run pytest
