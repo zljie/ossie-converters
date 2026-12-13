@@ -1387,8 +1387,9 @@ def _build_measures(model, cube_names, plan, tables, datasets, relationships,
 
     restored_fields = _restored_field_names(datasets, cube_names, plan)
     measures_by_cube = {}
+    local_measure_names = {}
     _build_dataset_measures(datasets, cube_names, plan, tables, measures_by_cube,
-                            dialect, issues, name, refs)
+                            dialect, issues, name, refs, local_measure_names=local_measure_names)
     refs.reserve_dataset_members(measures_by_cube, plan, reserved)
     for metric in (model.get("metrics") or []):
         mname_raw = require_str(metric, "name", "metric")
@@ -1419,6 +1420,22 @@ def _build_measures(model, cube_names, plan, tables, datasets, relationships,
                        "pass through; metric dropped")
             continue
         _report_dialect_fallback(issues, scope, expression_dialect, dialect)
+
+        # AGG references identify previously built dataset metrics, not physical columns.
+        if expression_dialect == DIALECT_OSSIE_SQL and not stash.get("sql"):
+            try:
+                bound = _bind_same_dataset_agg(expr, local_measure_names)
+            except ConversionError as exc:
+                issues.add(IssueType.DROPPED_NO_CUBE_EQUIVALENT, scope, f"{exc}; metric dropped")
+                continue
+            if bound is not None:
+                target, public_sql = bound
+                native_name = refs.native_name(mname_raw)
+                measure = {"name": native_name, "sql": public_sql, "type": "number"}
+                _apply_measure_metadata(metric, measure, stash, expression_dialect)
+                _record_model_metric_name(measure, mname_raw, mname, stash, issues, target)
+                _place(measures_by_cube, target, measure, name)
+                continue
 
         missing = _references_a_dropped_field(
             expr, tables, cube_names, plan, expression_dialect)
@@ -1637,7 +1654,7 @@ def _restored_model_metric(metric, restored_fields, tables, cube_names):
 
 
 def _build_dataset_measures(datasets, cube_names, plan, tables, measures_by_cube,
-                            dialect, issues, model_name, model_refs):
+                            dialect, issues, model_name, model_refs, *, local_measure_names=None):
     # Local expressions contain no metric references, so model-level metric names
     # must never shadow their fields. Ownership comes from the declaring dataset,
     # including COUNT(*) and other expressions with no field reference.
@@ -1778,6 +1795,50 @@ def _build_dataset_measures(datasets, cube_names, plan, tables, measures_by_cube
             escape_braces_for_cube(origin))
         _report_weekday_numbering(issues, scope, expression, used, measure)
         _place(measures_by_cube, target, measure, model_name)
+        if local_measure_names is not None:
+            local_measure_names[(normalize_identifier(ds_name), normalize_identifier(metric["name"]))] = (target, mname)
+
+
+def _bind_same_dataset_agg(expr, local_measure_names):
+    """Bind a scalar composition of AGG(dataset.metric) to native measure members.
+
+    Unsupported scope or grain is explicitly rejected rather than emitted as raw SQL.
+    """
+    try:
+        tree = sqlglot.parse_one(expr)
+    except sqlglot.errors.ParseError:
+        return None
+    calls = [n for n in tree.walk() if isinstance(n, sqlglot.exp.Anonymous) and n.name.upper() == "AGG"]
+    if not calls:
+        return None
+    targets, replacements = set(), []
+    marker = "__ossie_dataset_agg_"
+    while marker in expr:
+        marker += "x"
+    for i, call in enumerate(calls):
+        args = call.expressions
+        if len(args) != 1 or not isinstance(args[0], sqlglot.exp.Column) or len(args[0].parts) != 2:
+            raise ConversionError("AGG requires a qualified dataset metric reference")
+        key = tuple(normalize_identifier(p.name) for p in args[0].parts)
+        bound = local_measure_names.get(key)
+        if bound is None:
+            raise ConversionError("AGG references a missing or unexportable dataset metric")
+        target, name = bound
+        targets.add(target)
+        token = f"{marker}{i}__"
+        replacements.append((token, "{" + name + "}"))
+        call.replace(sqlglot.exp.column(token)) if call is not tree else None
+        if call is tree:
+            tree = sqlglot.exp.column(token)
+    if len(targets) != 1:
+        raise ConversionError("AGG across datasets is not yet supported")
+    names = {key for key, _ in replacements}
+    if any(not isinstance(c, sqlglot.exp.Column) or c.name not in names or len(c.parts) != 1 for c in tree.find_all(sqlglot.exp.Column)) or any(isinstance(n, (sqlglot.exp.AggFunc, sqlglot.exp.Query, sqlglot.exp.Window)) for n in tree.walk()):
+        raise ConversionError("AGG composition must be scalar and read only its bound measures")
+    sql = escape_braces_for_cube(tree.sql())
+    for token, ref in replacements:
+        sql = sql.replace(token, ref)
+    return next(iter(targets)), sql
 
 
 # Metric stash keys the exporter consumes itself rather than writing onto the
