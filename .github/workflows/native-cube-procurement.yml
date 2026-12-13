@@ -1,0 +1,154 @@
+name: Native Cube procurement verification
+on:
+  push:
+    branches: [ci/native-cube-procurement-20261214]
+permissions:
+  contents: read
+jobs:
+  cube-native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cb0b1ff0568db4306386eff9f9080c8d85bdb145
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/OSI
+          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
+          path: procurement-source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Export exact model in both relation directions without editing generated Cube definitions
+        working-directory: cube
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          git -C ../procurement-source rev-parse HEAD
+          uv sync
+          uv run pytest -q
+          uv run python - <<'PY'
+          from pathlib import Path
+          import yaml, copy, hashlib
+          from ossie_cube import convert_ossie_to_cube
+          path=Path("../procurement-source/examples/procurement_fulfillment.semantic_model.yaml")
+          original=yaml.safe_load(path.read_text())
+          print("MODEL_SHA",hashlib.sha256(path.read_bytes()).hexdigest())
+          for direction in ["ManyToOne","OneToMany"]:
+              model=copy.deepcopy(original)
+              if direction=="OneToMany":
+                  rel=model["relationships"][0]
+                  rel["from"],rel["to"]=rel["to"],rel["from"]
+                  rel["from_columns"],rel["to_columns"]=rel["to_columns"],rel["from_columns"]
+                  rel["cardinality"]=direction
+              files,issues=convert_ossie_to_cube(yaml.safe_dump(model,sort_keys=False))
+              print("CUBE_ISSUES",direction,[str(i) for i in issues])
+              root=Path("/tmp/procurement-cube")/direction
+              root.mkdir(parents=True,exist_ok=True)
+              for name,content in files.items():
+                  f=root/name
+                  f.parent.mkdir(parents=True,exist_ok=True)
+                  f.write_text(content)
+                  print("CUBE_EXPORTED",direction,name,content)
+              (root/"cube.js").write_text("module.exports = {};\n")
+          PY
+      - name: Start ephemeral native Cube and PostgreSQL using recorded image digests
+        run: |
+          docker pull postgres:16
+          docker pull cubejs/cube:latest
+          docker image inspect postgres:16 cubejs/cube:latest --format '{{json .RepoDigests}}'
+          PG_IMAGE=$(docker image inspect postgres:16 --format '{{.Id}}')
+          CUBE_IMAGE=$(docker image inspect cubejs/cube:latest --format '{{.Id}}')
+          echo "CUBE_IMAGE=$CUBE_IMAGE" >> "$GITHUB_ENV"
+          docker network create procurement-test
+          docker run -d --network procurement-test --name procurement-db -e POSTGRES_PASSWORD=fixture-only -e POSTGRES_DB=procurement "$PG_IMAGE"
+          for i in $(seq 1 60); do docker exec procurement-db pg_isready -U postgres -d procurement && break; sleep 2; done
+          docker exec -i procurement-db psql -v ON_ERROR_STOP=1 -U postgres -d procurement <<'SQL'
+          CREATE SCHEMA procurement;
+          CREATE TABLE procurement.suppliers(supplier_id VARCHAR PRIMARY KEY,supplier_code VARCHAR UNIQUE,supplier_name VARCHAR);
+          INSERT INTO procurement.suppliers VALUES ('S01','V01','North Supply'),('S02','V02','South Supply');
+          CREATE TABLE procurement.order_lines(line_id VARCHAR PRIMARY KEY,supplier_code VARCHAR,status VARCHAR,planned_receipt_date DATE,item_code VARCHAR,ordered_qty INTEGER,accepted_qty INTEGER);
+          INSERT INTO procurement.order_lines VALUES
+          ('A','V01','confirmed','2026-11-01','M01',100,90),('B','V01','confirmed','2026-11-30','M01',50,55),
+          ('C','V01','received','2026-11-15','M01',20,0),('D','V02','confirmed','2026-11-15','M01',100,105),
+          ('E','V01','confirmed','2026-12-01','M01',10,15),('F','V01','confirmed','2026-10-31','M01',0,0);
+          SQL
+      - name: Execute actual Cube REST queries in both orientations
+        run: |
+          cat > /tmp/cube_check.py <<'PY'
+          import json, urllib.request, urllib.parse, urllib.error, time, hmac, hashlib, base64, math, sys
+          direction=sys.argv[1]
+          def enc(v):return base64.urlsafe_b64encode(v).decode().rstrip("=")
+          jwt=enc(b'{"alg":"HS256","typ":"JWT"}')+"."+enc(json.dumps({"exp":int(time.time())+3600}).encode())
+          jwt+="."+enc(hmac.new(b"fixture-only-secret",jwt.encode(),hashlib.sha256).digest())
+          def call(path,query=None,tries=40):
+              url="http://127.0.0.1:4000/cubejs-api/v1/"+path
+              if query is not None:url+="?"+urllib.parse.urlencode({"query":json.dumps(query)})
+              error=None
+              for i in range(tries):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={"Authorization":jwt}),timeout=15) as f:
+                          body=json.load(f)
+                      if body.get("error")=="Continue wait":
+                          time.sleep(2);continue
+                      if "error" in body:raise AssertionError(body)
+                      return body
+                  except urllib.error.HTTPError as e:
+                      error=e.read().decode();print("HTTP",e.code,error)
+                      if e.code==400:raise AssertionError(error)
+                  except (urllib.error.URLError,TimeoutError) as e:error=str(e)
+                  time.sleep(2)
+              raise RuntimeError(error)
+          meta=call("meta");print("CUBE_NATIVE_META",direction,json.dumps(meta))
+          cubes={c["name"]:c for c in meta["cubes"]}
+          view=cubes["procurement_fulfillment"]
+          def member(category,suffix):
+              items=[x["name"] for x in view[category] if x["name"].split(".")[-1]==suffix]
+              if not items:
+                  items=[x["name"] for x in view[category] if x["name"].endswith("_"+suffix)]
+              assert len(items)==1,(category,suffix,items)
+              return items[0]
+          names=["eligible_lines","distinct_eligible_lines","accepted_units","ordered_units","fulfillment_pct"]
+          measures=[member("measures",n) for n in names]
+          supplier=member("dimensions","supplier_name")
+          date=member("dimensions","planned_receipt_date")
+          q={"measures":measures,"dimensions":[supplier],"timeDimensions":[{"dimension":date,"granularity":"month","dateRange":["2026-10-01","2026-12-31"]}],"timezone":"UTC"}
+          print("CUBE_NATIVE_QUERY",direction,json.dumps(q))
+          rows=call("load",q)["data"]
+          print("CUBE_NATIVE_ROWS",direction,json.dumps(rows))
+          expected={("North Supply","2026-10"):(1,1,0,0,None),("North Supply","2026-11"):(2,2,145,150,100*145/150),("South Supply","2026-11"):(1,1,105,100,105),("North Supply","2026-12"):(1,1,15,10,150)}
+          assert len(rows)==len(expected),rows
+          seen=set()
+          for row in rows:
+              k=(row[supplier],str(row[date+".month"])[:7]);seen.add(k)
+              exp=expected[k]
+              for name,target in zip(measures,exp):
+                  value=row[name]
+                  assert (value is None if target is None else value is not None and math.isclose(float(value),target,rel_tol=1e-8)),(k,name,value,target)
+          assert seen==set(expected)
+          q2={"dimensions":["order_lines.line_id","order_lines.needs_review"],"timezone":"UTC"}
+          flags=call("load",q2)["data"]
+          print("CUBE_NATIVE_FLAGS",direction,json.dumps(flags))
+          flagmap={r["order_lines.line_id"]:str(r["order_lines.needs_review"]).lower() for r in flags}
+          assert flagmap["B"]=="true" and flagmap["D"]=="false"
+          print("CUBE_NATIVE_PASS",direction)
+          PY
+          rc=0
+          for direction in ManyToOne OneToMany; do
+            docker run -d --network procurement-test --name procurement-cube -p 127.0.0.1:4000:4000 -v "/tmp/procurement-cube/$direction:/cube/conf" -e CUBEJS_DEV_MODE=true -e CUBEJS_API_SECRET=fixture-only-secret -e CUBEJS_DB_TYPE=postgres -e CUBEJS_DB_HOST=procurement-db -e CUBEJS_DB_NAME=procurement -e CUBEJS_DB_USER=postgres -e CUBEJS_DB_PASS=fixture-only -e CUBEJS_SCHEMA_PATH=model "$CUBE_IMAGE"
+            python /tmp/cube_check.py "$direction" || rc=1
+            docker logs --tail 100 procurement-cube
+            docker rm -f procurement-cube
+          done
+          exit "$rc"
+      - name: Clean up isolated containers
+        if: always()
+        run: |
+          docker rm -f procurement-cube procurement-db || true
+          docker network rm procurement-test || true
