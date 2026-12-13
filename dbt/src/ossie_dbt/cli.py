@@ -33,7 +33,7 @@ from ossie import OssieSemanticModel
 from ossie._loading import UniqueKeyLoader
 from ossie_dbt.converter_issues import ConverterIssue, ConverterIssueType
 from ossie_dbt.msi_to_ossie import MSIToOssieConverter
-from ossie_dbt.ossie_to_msi import OssieToMSIConverter
+from ossie_dbt.ossie_to_msi import OssieToMSIConverter, UnsupportedSourceRelationError
 
 from metricflow_semantics.model.dbt_manifest_parser import parse_manifest_from_dbt_generated_manifest
 
@@ -63,6 +63,7 @@ _ISSUE_REASON: dict[ConverterIssueType, str] = {
         "an input metric is listed more than once under one reference with differing filters, "
         "so the expression reference is ambiguous; give each occurrence a distinct alias"
     ),
+    ConverterIssueType.UNSUPPORTED_FIELD_EXPRESSION: "the field has no usable expression",
     ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION: (
         "the expression cannot be represented by supported aggregations or same-dataset AGG composition, "
         "or native DERIVED input references cannot be resolved safely"
@@ -83,6 +84,11 @@ _ISSUE_REASON: dict[ConverterIssueType, str] = {
         "no single aggregation time dimension could be carried across, and the converter does not guess one, "
         "so MetricFlow cannot tell which time dimension the metric aggregates on"
     ),
+    ConverterIssueType.FILTER_GROUP_SEMANTICS_LOSS: (
+        "a CASE condition on a related dataset became a MetricFlow filter, which is applied before aggregation: "
+        "a group with no matching rows is left out instead of returned with 0 (COUNT) or NULL; the other groups "
+        "and the total are unchanged"
+    ),
     ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED: (
         "MetricFlow metric names are unique across the manifest, and a model-level metric or another "
         "dataset's metric already uses this name; rename one of them"
@@ -99,6 +105,7 @@ _DROPPED_ISSUE_TYPES = {
     ConverterIssueType.NATURAL_ENTITY_DROPPED,
     ConverterIssueType.ROW_COUNT_METRIC_DROPPED,
     ConverterIssueType.AMBIGUOUS_REFERENCE_METRIC_DROPPED,
+    ConverterIssueType.UNSUPPORTED_FIELD_EXPRESSION,
     ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION,
     ConverterIssueType.NON_PORTABLE_METRIC_SEMANTICS,
     ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED,
@@ -135,7 +142,11 @@ def _cmd_ossie_to_msi(args: argparse.Namespace) -> None:
         print(f"Error: {input_path}: not valid Ossie YAML: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
     document = OssieSemanticModel.model_validate(raw)
-    result = OssieToMSIConverter().convert(document)
+    try:
+        result = OssieToMSIConverter().convert(document)
+    except UnsupportedSourceRelationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     _print_issues(result.issues)
 
     # PydanticSemanticManifest subclasses pydantic.v1.BaseModel, whose JSON

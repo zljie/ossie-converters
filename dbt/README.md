@@ -206,11 +206,15 @@ and a metric's aggregation time dimension as `{"agg_time_dimension": "..."}` on 
   The value's own aggregation time dimension in such a condition becomes
   `{{ TimeDimension('metric_time', 'day') }}`, and its other fields need the dataset's
   primary entity (from the dataset key or a `DBT` `primary_entity` entry); conditions
-  on the value's own dataset alone stay in the `CASE`. A sole unknown qualifier is accepted as an alias only in a
+  on the value's own dataset alone stay in the `CASE`. MetricFlow applies a filter before
+  aggregating, so a group with no matching rows is left out of a grouped result instead of
+  returned with 0 (`COUNT`) or NULL; every other group and the total are unchanged. Each such
+  metric is reported with `FILTER_GROUP_SEMANTICS_LOSS`. A sole unknown qualifier is accepted as an alias only in a
   single-dataset document; multiple unknown qualifiers are never collapsed.
-- Field and metric dialect selection skips non-SQL entries, then prefers the configured
-  dialect, the top-level `sql` (portable `OSSIE_SQL_2026`, which wins over an
-  `OSSIE_SQL_2026` entry), and the first available SQLGlot-readable SQL entry.
+- Field and metric selection prefers the configured dialect, then top-level
+  `sql`, then the first eligible entry. Metrics require SQLGlot-readable SQL.
+  An `OSSIE_SQL_2026` entry in `nonportable_dialects` is opaque. A field or
+  metric with only that entry is omitted with a warning.
   Parsing and rendering retain that dialect through ratio decomposition.
   The ANSI/portable core uses SQLGlot's Snowflake reader for its unit-first
   `DATEADD`/`DATEDIFF` syntax; this is syntax handling, not Snowflake execution.
@@ -292,3 +296,7 @@ Generate new Syrupy snapshots:
 ```bash
 uv run pytest --snapshot-update
 ```
+
+### SQL query sources
+
+MetricFlow node relations identify physical tables or views. A parseable SQL query in an Ossie dataset's `source` cannot be represented as a node relation by this converter. Export now fails with `UNSUPPORTED_SOURCE_RELATION` instead of treating the query text (including dots in expressions and table names) as database/schema/alias parts. Materialize the original query and bind a physical relation explicitly before export; this converter does not execute or invent such a materialization.

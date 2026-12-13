@@ -90,6 +90,10 @@ from metricflow_semantic_interfaces.type_enums import (
 )
 
 
+class UnsupportedSourceRelationError(ValueError):
+    """A query source needs an explicit physical binding before MSI export."""
+
+
 @dataclass(frozen=True)
 class _KeySets:
     primary: Set[str]
@@ -399,7 +403,11 @@ class OssieToMSIConverter:
         issues: List[ConverterIssue] = []
 
         for field in dataset.fields or []:
-            expr = self._get_expression(field.expression)
+            selected = self._get_dialect_expression(field.expression)
+            if selected is None:
+                issues.append(ConverterIssue(ConverterIssueType.UNSUPPORTED_FIELD_EXPRESSION, field.name))
+                continue
+            expr = selected.expression
             issues.extend(
                 self._classify_field(
                     field,
@@ -418,7 +426,7 @@ class OssieToMSIConverter:
         return (
             PydanticSemanticModel(
                 name=dataset.name,
-                node_relation=self._parse_source(dataset.source),
+                node_relation=self._parse_source(dataset.source, dataset.name),
                 description=dataset.description,
                 entities=entities,
                 dimensions=dimensions,
@@ -761,6 +769,8 @@ class OssieToMSIConverter:
             mark_ratio_helpers(converted)
             metrics.extend(converted)
             taken_names.update(reserved_names)
+            if any(m.filter is not None for m in converted):
+                issues.append(ConverterIssue(ConverterIssueType.FILTER_GROUP_SEMANTICS_LOSS, element_name))
         except _UnresolvedRowCountDataset:
             # Also drops a ratio and its sub-metrics as a whole, so nothing references a missing metric.
             issues.append(
@@ -1049,50 +1059,25 @@ class OssieToMSIConverter:
             f"'COUNT({qualifier}.*)' does not match exactly one dataset ({', '.join(dataset_names)})"
         )
 
-    def _get_expression(self, ossie_expr: OssieExpression) -> str:
-        """Return the expression string for the preferred dialect."""
-        dialect_expr = self._get_dialect_expression(ossie_expr)
-        return dialect_expr.expression if dialect_expr is not None else ""
-
     def _get_dialect_expression(
         self, ossie_expr: OssieExpression, sql_only: bool = False
     ) -> Optional[OssieDialectExpression]:
-        """Return the expression for the preferred dialect.
-
-        Preference order: the converter's dialect, then the top-level ``sql``
-        (which wins over an OSSIE_SQL_2026 entry), then OSSIE_SQL_2026, then the
-        first entry available. OSSIE_SQL_2026 is Ossie's portable expression
-        language, based on ANSI SQL:2003 Core, so it is treated as an ANSI_SQL
-        equivalent rather than left to the positional fallback.
-        With ``sql_only``, non-SQL entries are excluded before applying that order.
-
-        `nonportable_dialects` has no `uniqueItems` constraint, so one dialect may appear
-        more than once. The first entry wins in that case, as it already does
-        for the converter's own dialect. The scan is not cut short on an
-        OSSIE_SQL_2026 match because the converter's dialect outranks it and
-        may still appear further down the list.
-        """
-        # The top-level `sql` is written in OSSIE_SQL_2026 and wins over an OSSIE_SQL_2026 entry.
-        ossie_sql_expr: Optional[OssieDialectExpression] = (
-            OssieDialectExpression(dialect=OssieDialect.OSSIE_SQL_2026, expression=ossie_expr.sql)
-            if ossie_expr.sql is not None
-            else None
-        )
-        first_expr: Optional[OssieDialectExpression] = ossie_sql_expr
-
-        for dialect_expr in ossie_expr.nonportable_dialects or []:
-            if sql_only and self._sql_dialect(dialect_expr.dialect) is None:
+        """Prefer the configured dialect, then top-level SQL, then the first eligible entry."""
+        fallback = None
+        for entry in ossie_expr.nonportable_dialects or []:
+            # Only top-level sql carries portable semantics (apache/ossie#868).
+            if entry.dialect == "OSSIE_SQL_2026":
                 continue
-            if first_expr is None:
-                first_expr = dialect_expr
-            if dialect_expr.dialect == self._dialect:
-                return dialect_expr
-            if dialect_expr.dialect == OssieDialect.OSSIE_SQL_2026 and ossie_sql_expr is None:
-                ossie_sql_expr = dialect_expr
+            if sql_only and self._sql_dialect(entry.dialect) is None:
+                continue
+            if entry.dialect == self._dialect:
+                return entry
+            if fallback is None:
+                fallback = entry
 
-        if ossie_sql_expr is not None:
-            return ossie_sql_expr
-        return first_expr
+        if ossie_expr.sql is not None:
+            return OssieDialectExpression(dialect=OssieDialect.ANSI_SQL, expression=ossie_expr.sql)
+        return fallback
 
     @staticmethod
     def _sql_dialect(dialect: str) -> Optional[str]:
@@ -1107,7 +1092,7 @@ class OssieToMSIConverter:
         }:
             return None
         # The portable core's DATEADD/DATEDIFF unit-first syntax matches this reader.
-        if dialect in {OssieDialect.ANSI_SQL, OssieDialect.OSSIE_SQL_2026}:
+        if dialect == OssieDialect.ANSI_SQL:
             return "snowflake"
         reader = dialect.lower()
         try:
@@ -1117,8 +1102,19 @@ class OssieToMSIConverter:
         return reader
 
     @staticmethod
-    def _parse_source(source: str) -> PydanticNodeRelation:
-        """Parse `schema.table` or `db.schema.table` into a PydanticNodeRelation."""
+    def _parse_source(source: str, dataset_name: str = "<unknown>") -> PydanticNodeRelation:
+        """Parse a physical relation; never turn a SQL query into relation names."""
+        try:
+            parsed = sqlglot.parse(source)
+        except sqlglot.errors.ParseError:
+            # Preserve legacy physical-name handling. This check specifically
+            # rejects parseable SQL queries, not arbitrary vendor identifiers.
+            parsed = []
+        if any(isinstance(statement, exp.Query) for statement in parsed):
+            raise UnsupportedSourceRelationError(
+                f"UNSUPPORTED_SOURCE_RELATION: dataset {dataset_name!r} has a SQL query source; "
+                "materialize the query and bind its physical relation before MSI export"
+            )
         parts = source.split(".")
         if len(parts) >= 3:
             database, schema, alias = parts[0], parts[1], ".".join(parts[2:])
