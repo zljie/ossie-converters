@@ -123,6 +123,14 @@ dataset keys. On conversion back to Ossie, a shared entity that is PRIMARY or
 UNIQUE in both datasets produces `OneToOne`. A FOREIGN-to-PRIMARY/UNIQUE pair
 uses the default `ManyToOne` direction.
 
+A metric filter that reaches another semantic model through an entity, such as
+`{{ Dimension('customer_id__region') }}`, resolves to that model's dataset
+(`customers.region`) when exactly one other semantic model has the entity as its
+primary, unique or natural key; otherwise it is left as written.
+`{{ TimeDimension('metric_time', 'day') }}` resolves to the metric's aggregation time
+dimension, and a time dimension referenced at its own granularity to its field. A
+semantic model's `primary_entity` is kept in a `DBT` `nonportable_extensions` entry.
+
 A RATIO metric becomes `(numerator) / NULLIF(denominator, 0)`: MetricFlow returns NULL for a group whose
 denominator is 0, and the Ossie expression does the same rather than leave division by zero to the engine.
 
@@ -165,12 +173,40 @@ and a metric's aggregation time dimension as `{"agg_time_dimension": "..."}` on 
 - `SUM(<constant>)` (e.g. `SUM(1)`) keeps its constant, but has no column to place it in a dataset: with more than one dataset it is skipped with `ROW_COUNT_METRIC_DROPPED`
 - `COUNT(DISTINCT *)`, `COUNT(DISTINCT 1)` and the like, anywhere in an expression, are skipped with `ROW_COUNT_METRIC_DROPPED`: they count whether any row exists, not how many
 - `(expr_a) / (expr_b)` or `(expr_a) / NULLIF(expr_b, 0)` → RATIO metric with auto-generated SIMPLE sub-metrics named `<metric>_numerator` and `<metric>_denominator` (MetricFlow rejects names with a double underscore); if a name is already taken, `_2`, `_3`, … is appended. Generated helpers remain public and directly queryable, preserving compatibility with existing MetricFlow queries and saved queries. The owning ratio carries versioned `config.meta.ossie.generated_ratio_helpers` provenance (helper names and a signature of the complete generated definitions). Reverse conversion folds away helpers only when that family is unchanged, has no external metric or saved-query references, and exports without conversion issues. Missing, malformed, stale, or stripped provenance conservatively retains helpers; names alone never identify generated metrics. Legacy unmarked projects therefore retain their existing output. Private metrics always report `PRIVATE_METRIC_DROPPED`; inlining cannot preserve their visibility contract.
+- Dataset-scoped metrics (`datasets[].metrics`) are converted like model-level ones,
+  but against their own dataset only, so an unqualified field name or a bare
+  `COUNT(*)` resolves to that dataset. A source column written as `source.column`
+  (the `source` qualifier is case insensitive) becomes `column` on that dataset, unless
+  the dataset declares a field named `source`. Any other qualifier except the dataset's
+  own name, such as another dataset's name, is skipped with an
+  `UNSUPPORTED_METRIC_EXPRESSION` warning. A metric that evaluates a source measure
+  with `AGG(source.measure)` is also skipped with that warning: it needs a source that
+  is a measure relation, and a MetricFlow semantic model reads a plain table. MetricFlow
+  metric names are unique across the manifest, so a dataset metric whose name is already
+  used by a model-level metric or by an earlier dataset's metric is skipped with a
+  `DUPLICATE_METRIC_NAME_DROPPED` warning
+- A model metric that composes `AGG(dataset.metric)` references from one dataset
+  with supported scalar SQL becomes a native DERIVED metric. For example,
+  `100.0 * AGG(orders.accepted_units) / NULLIF(AGG(orders.ordered_units), 0)`
+  becomes `100.0 * accepted_units / NULLIF(ordered_units, 0)` with those two
+  native metrics as explicit inputs. Each referenced dataset metric must have
+  converted successfully. Unknown references, raw fields mixed into this expression,
+  nested aggregation, and cross-dataset AGG composition are skipped with
+  `UNSUPPORTED_METRIC_EXPRESSION`; no join grain is inferred.
 - A root aggregate over a scalar SQL expression (for example,
   `SUM(CASE WHEN ... THEN amount ELSE 0 END)`) → SIMPLE metric with the
   scalar expression in `expr` and the root function in `agg`
 - Compound expressions resolve each referenced column independently. All columns
   must identify one dataset; ambiguous unqualified or cross-dataset references
-  are refused. A sole unknown qualifier is accepted as an alias only in a
+  are refused, with one exception: in `AGG(CASE WHEN condition THEN value END)`,
+  a condition on a dataset the value's dataset has exactly one relationship to
+  (with one `from_columns` entry), naming its declared dataset and field names,
+  becomes a metric filter through that entity, e.g.
+  `customers.region = 'EMEA'` becomes `{{ Dimension('customer_id__region') }} = 'EMEA'`.
+  The value's own aggregation time dimension in such a condition becomes
+  `{{ TimeDimension('metric_time', 'day') }}`, and its other fields need the dataset's
+  primary entity (from the dataset key or a `DBT` `primary_entity` entry); conditions
+  on the value's own dataset alone stay in the `CASE`. A sole unknown qualifier is accepted as an alias only in a
   single-dataset document; multiple unknown qualifiers are never collapsed.
 - Field and metric dialect selection skips non-SQL entries, then prefers the configured
   dialect, the top-level `sql` (portable `OSSIE_SQL_2026`, which wins over an
@@ -188,11 +224,50 @@ and a metric's aggregation time dimension as `{"agg_time_dimension": "..."}` on 
   `UNSUPPORTED_METRIC_EXPRESSION` issue
 - Time dimensions always receive `TimeGranularity.DAY` (Ossie carries no granularity field)
 - A `DBT` `nonportable_extensions` entry whose `data` has a `meta` object is restored to `config.meta` on the matching semantic model, entity, dimension, or metric. When the element has an Ossie `datatype`, it replaces any `meta.ossie.datatype` in the entry, so an edited datatype is not undone on the next dbt → Ossie pass
-- A `DBT` entry on the Ossie model with a `time_spines` list is restored to `project_configuration.time_spines`; a `DBT` entry on a dataset with `defaults.agg_time_dimension` is restored to the semantic model's defaults; and a `DBT` entry on a metric with `agg_time_dimension` is restored to that metric's aggregation time dimension, including on the sub-metrics generated for a ratio. A malformed `time_spines` value is skipped with `INVALID_DBT_CUSTOM_EXTENSION`
+- A `DBT` entry on the Ossie model with a `time_spines` list is restored to `project_configuration.time_spines`; a `DBT` entry on a dataset with `defaults.agg_time_dimension` is restored to the semantic model's defaults, and one with `primary_entity` to its primary entity; and a `DBT` entry on a metric with `agg_time_dimension` is restored to that metric's aggregation time dimension, including on the sub-metrics generated for a ratio. A malformed `time_spines` value is skipped with `INVALID_DBT_CUSTOM_EXTENSION`
 - The converter never guesses a time dimension. A manifest without a time spine reports `TIME_SPINE_LOSS`, and a simple metric with neither an aggregation time dimension nor a semantic model default reports `AGG_TIME_DIMENSION_LOSS`, because MetricFlow cannot load or query such a manifest
 - `DBT` entries without a `meta` key and without the keys above (dbt config such as `materialized`), entries with an empty `meta`, other vendors' entries, and relationship-level `nonportable_extensions` are not carried into the manifest
 - A `DBT` entry whose `data` is not a JSON object, or whose `meta` is not an object, is skipped with `INVALID_DBT_CUSTOM_EXTENSION`; the rest of the element still converts
 - When more than one `DBT` entry on the same element carries `meta`, the first is kept and the others are ignored with `DUPLICATE_DBT_CUSTOM_EXTENSION`
+
+### Dataset scope provenance
+
+MetricFlow metrics have a global namespace. Their SIMPLE, RATIO, and DERIVED
+definitions are emitted independently of any Ossie provenance and contain the
+actual native expressions and dependencies. Dataset scope and authored
+`AGG(dataset.metric)` spelling are additionally preserved in the reserved
+`config.meta.ossie.scoped_metric_origin` annotation, version 1. This vendor
+metadata contains the original Ossie metric, its dataset scope, its native metric
+family, referenced semantic models, and an integrity checksum. It is an
+interchange annotation, not a native dbt execution feature.
+
+Reverse conversion always imports the current native definitions first. It
+restores the original metric only when the annotation, native family, and model
+bindings are unchanged and convert without loss diagnostics. A model AGG origin
+also requires each referenced dataset origin to remain valid. Editing native
+aggregation, expression, filter, visibility, metadata, source relation, or field
+bindings prevents old source replay and reports `METRIC_ORIGIN_NOT_RESTORED`.
+Malformed annotations and removed dependency annotations likewise prevent
+restoration. The current native definition stays at model scope when convertible;
+the converter does not manufacture a missing native metric from metadata.
+
+DERIVED input expansion uses parsed, unqualified column references and replaces
+their original source spans once. Names inside string literals, comments, or
+function calls are not input references; inserted SQL is never scanned again.
+An expression that cannot be parsed safely reports `UNSUPPORTED_METRIC_EXPRESSION`
+and is not restored from origin metadata.
+
+If all origin annotations are removed, the manifest is an ordinary native dbt
+manifest: it imports as flat model metrics, with no claim to recover a lost
+dataset scope. The annotation is consumed on import, so repeated round trips
+do not accumulate it in Ossie extensions. Other user metadata is retained; a
+non-object `meta.ossie` or an existing reserved origin key is not overwritten and
+reports the scope diagnostic instead.
+
+This mapping does not supply a time spine or guess an aggregation time dimension.
+Those bindings remain necessary before deploying the manifest to MetricFlow.
+Converter round-trip and reference SQL tests do not demonstrate execution on a
+deployed dbt semantic layer.
 
 ### Generated ratio helper provenance
 

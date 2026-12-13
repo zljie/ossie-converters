@@ -64,8 +64,8 @@ _ISSUE_REASON: dict[ConverterIssueType, str] = {
         "so the expression reference is ambiguous; give each occurrence a distinct alias"
     ),
     ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION: (
-        "MetricFlow SIMPLE metrics require one supported aggregation over a safe scalar expression "
-        "owned by exactly one semantic model"
+        "the expression cannot be represented by supported aggregations or same-dataset AGG composition, "
+        "or native DERIVED input references cannot be resolved safely"
     ),
     ConverterIssueType.INVALID_DBT_CUSTOM_EXTENSION: (
         "its DBT nonportable_extensions data is not a JSON object, or its meta is not an object, "
@@ -83,6 +83,14 @@ _ISSUE_REASON: dict[ConverterIssueType, str] = {
         "no single aggregation time dimension could be carried across, and the converter does not guess one, "
         "so MetricFlow cannot tell which time dimension the metric aggregates on"
     ),
+    ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED: (
+        "MetricFlow metric names are unique across the manifest, and a model-level metric or another "
+        "dataset's metric already uses this name; rename one of them"
+    ),
+    ConverterIssueType.METRIC_ORIGIN_NOT_RESTORED: (
+        "Ossie metric scope provenance is unavailable, stale, or inconsistent with native definitions; "
+        "the current native definition is retained at model scope when it can be converted"
+    ),
 }
 
 _DROPPED_ISSUE_TYPES = {
@@ -93,6 +101,7 @@ _DROPPED_ISSUE_TYPES = {
     ConverterIssueType.AMBIGUOUS_REFERENCE_METRIC_DROPPED,
     ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION,
     ConverterIssueType.NON_PORTABLE_METRIC_SEMANTICS,
+    ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED,
 }
 
 

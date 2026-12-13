@@ -45,6 +45,9 @@ def _definition(metric: PydanticMetric) -> dict:
     ossie = meta.get("ossie")
     if isinstance(ossie, dict):
         ossie.pop(_KEY, None)
+        # Scope provenance is not part of the native metric definition. Both
+        # annotations are signed independently, without recursive checksums.
+        ossie.pop("scoped_metric_origin", None)
         if not ossie:
             meta.pop("ossie", None)
     if not meta:

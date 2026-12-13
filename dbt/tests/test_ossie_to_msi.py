@@ -929,6 +929,321 @@ def _doc_with_metric_expression(expression: OssieExpression) -> OssieSemanticMod
     )
 
 
+class TestOssieToMSIDatasetScopedMetrics:
+    """Metrics declared on a dataset (`datasets[].metrics`) belong to that dataset.
+
+    Their expressions reference the dataset's own fields by unqualified name and its
+    source columns as `source.column`, so each one is resolved against its own dataset only.
+    """
+
+    @staticmethod
+    def _orders_and_returns(orders_metrics=None, returns_metrics=None) -> list:
+        # Both datasets have an `amount` field, so an unqualified `amount` is ambiguous
+        # at the model root and only the declaring dataset can resolve it.
+        return [
+            _ossie_dataset(
+                "orders",
+                fields=[_ossie_field("order_id"), _ossie_field("amount"), _ossie_field("ordered_on", is_time=True)],
+                primary_key=["order_id"],
+                metrics=orders_metrics,
+            ),
+            _ossie_dataset(
+                "returns",
+                fields=[_ossie_field("return_id"), _ossie_field("amount"), _ossie_field("ordered_on", is_time=True)],
+                primary_key=["return_id"],
+                metrics=returns_metrics,
+            ),
+        ]
+
+    def test_dataset_metric_is_exported_on_its_own_semantic_model(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                returns_metrics=[_ossie_metric("returned_amount", "SUM(amount)", description="Refunds")]
+            )
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        (metric,) = result.output.metrics
+        assert metric.name == "returned_amount"
+        assert metric.description == "Refunds"
+        assert metric.type == MetricType.SIMPLE
+        assert metric.type_params.expr == "amount"
+        params = metric.type_params.metric_aggregation_params
+        assert params is not None
+        assert params.semantic_model == "returns"
+        assert params.agg == AggregationType.SUM
+        assert SemanticManifestValidator().validate_semantic_manifest(result.output).errors == ()
+
+    def test_the_same_expression_at_the_model_root_is_ambiguous(self) -> None:
+        """The unqualified `amount` resolves only because the metric names its dataset."""
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(),
+            metrics=[_ossie_metric("returned_amount", "SUM(amount)")],
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.output.metrics == []
+        assert result.issues == [
+            ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "returned_amount")
+        ]
+
+    def test_row_count_counts_its_own_dataset(self) -> None:
+        doc = _ossie_doc(datasets=self._orders_and_returns(orders_metrics=[_ossie_metric("order_count", "COUNT(*)")]))
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        (metric,) = result.output.metrics
+        params = metric.type_params.metric_aggregation_params
+        assert params is not None
+        assert params.semantic_model == "orders"
+        assert params.agg == AggregationType.COUNT
+
+    def test_ratio_stays_on_its_own_dataset(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                orders_metrics=[_ossie_metric("avg_order_amount", "SUM(amount) / COUNT(order_id)")]
+            )
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        by_type = {metric.type: metric for metric in result.output.metrics}
+        assert by_type[MetricType.RATIO].name == "avg_order_amount"
+        simple = [metric for metric in result.output.metrics if metric.type == MetricType.SIMPLE]
+        assert len(simple) == 2
+        for metric in simple:
+            params = metric.type_params.metric_aggregation_params
+            assert params is not None
+            assert params.semantic_model == "orders"
+
+    def test_ratio_helpers_carry_provenance_and_fold_back(self) -> None:
+        """A dataset ratio is marked like a model-level one, so the reverse pass folds its helpers away."""
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                orders_metrics=[_ossie_metric("avg_order_amount", "SUM(amount) / COUNT(order_id)")]
+            )
+        )
+        forward = OssieToMSIConverter().convert(doc)
+
+        assert forward.issues == []
+        (ratio,) = [metric for metric in forward.output.metrics if metric.type == MetricType.RATIO]
+        assert ratio.config is not None
+        assert ratio.config.meta["ossie"]["generated_ratio_helpers"]["names"] == [
+            "avg_order_amount_numerator",
+            "avg_order_amount_denominator",
+        ]
+
+        backward = MSIToOssieConverter().convert(forward.output)
+        assert backward.issues == []
+        assert backward.output.metrics is None
+        assert [metric.name for metric in backward.output.datasets[0].metrics or []] == ["avg_order_amount"]
+
+    def test_name_taken_by_a_model_metric_is_dropped_with_issue(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(orders_metrics=[_ossie_metric("total", "SUM(amount)")]),
+            metrics=[_ossie_metric("total", "SUM(returns.amount)")],
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        (metric,) = result.output.metrics
+        params = metric.type_params.metric_aggregation_params
+        assert params is not None
+        assert params.semantic_model == "returns"
+        assert result.issues == [ConverterIssue(ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED, "orders.total")]
+
+    def test_name_taken_by_another_dataset_is_dropped_with_issue(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                orders_metrics=[_ossie_metric("total", "SUM(amount)")],
+                returns_metrics=[_ossie_metric("total", "SUM(amount)")],
+            )
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert [metric.name for metric in result.output.metrics] == ["total"]
+        assert result.issues == [ConverterIssue(ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED, "returns.total")]
+
+    def test_ratio_sub_metric_names_avoid_dataset_metric_names(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(orders_metrics=[_ossie_metric("rate_numerator", "SUM(amount)")]),
+            metrics=[_ossie_metric("rate", "SUM(orders.amount) / COUNT(orders.order_id)")],
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        names = [metric.name for metric in result.output.metrics]
+        assert sorted(names) == ["rate", "rate_denominator", "rate_numerator", "rate_numerator_2"]
+        (ratio,) = [metric for metric in result.output.metrics if metric.type == MetricType.RATIO]
+        assert ratio.type_params.numerator.name == "rate_numerator_2"
+        assert SemanticManifestValidator().validate_semantic_manifest(result.output).errors == ()
+
+    def test_unsupported_dataset_metric_is_reported_with_its_dataset(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                orders_metrics=[_ossie_metric("running_amount", "SUM(amount) OVER (ORDER BY order_id)")]
+            )
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.output.metrics == []
+        assert result.issues == [
+            ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "orders.running_amount")
+        ]
+
+    @pytest.mark.parametrize("qualifier", ["source", "SOURCE", "Source"])
+    def test_source_column_resolves_to_its_own_dataset(self, qualifier: str) -> None:
+        """`source.column` names a column of the dataset's source that need not be a declared field."""
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                returns_metrics=[_ossie_metric("refunded_cents", f"SUM({qualifier}.REFUND_CENTS)")]
+            )
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        (metric,) = result.output.metrics
+        assert metric.type_params.expr == "REFUND_CENTS"
+        params = metric.type_params.metric_aggregation_params
+        assert params is not None
+        assert params.semantic_model == "returns"
+        assert params.agg == AggregationType.SUM
+        assert SemanticManifestValidator().validate_semantic_manifest(result.output).errors == ()
+
+    def test_source_qualifier_is_stripped_inside_a_scalar_body(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                orders_metrics=[
+                    _ossie_metric("paid_amount", "SUM(CASE WHEN source.status = 'paid' THEN source.gross ELSE 0 END)")
+                ]
+            )
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        (metric,) = result.output.metrics
+        assert metric.type_params.expr == "CASE WHEN status = 'paid' THEN gross ELSE 0 END"
+        params = metric.type_params.metric_aggregation_params
+        assert params is not None
+        assert params.semantic_model == "orders"
+
+    def test_source_column_reaches_past_a_field_of_the_same_name(self) -> None:
+        doc = _ossie_doc(
+            datasets=[
+                _ossie_dataset(
+                    "orders",
+                    fields=[_ossie_field("order_id"), _ossie_field("amount", "amount_cents / 100")],
+                    primary_key=["order_id"],
+                    metrics=[_ossie_metric("raw_amount", "SUM(source.amount)")],
+                )
+            ]
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        (metric,) = result.output.metrics
+        assert metric.type_params.expr == "amount"
+
+    def test_mixed_logical_and_source_columns_preserve_their_distinct_meaning(self) -> None:
+        doc = _ossie_doc(datasets=[_ossie_dataset(
+            "orders",
+            fields=[_ossie_field("order_id"), _ossie_field("amount", "amount_cents / 100")],
+            primary_key=["order_id"],
+            metrics=[_ossie_metric("mixed_amount", "SUM(amount + source.amount)")],
+        )])
+        result = OssieToMSIConverter().convert(doc)
+        assert result.issues == []
+        (metric,) = result.output.metrics
+        assert metric.type_params.expr == "(amount_cents / 100) + amount"
+
+    def test_source_columns_in_a_ratio_stay_on_their_own_dataset(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                orders_metrics=[_ossie_metric("discount_rate", "SUM(source.discount) / SUM(source.gross)")]
+            )
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        simple = {
+            metric.type_params.expr: metric.type_params.metric_aggregation_params
+            for metric in result.output.metrics
+            if metric.type == MetricType.SIMPLE
+        }
+        assert sorted(simple) == ["discount", "gross"]
+        assert {params.semantic_model for params in simple.values() if params is not None} == {"orders"}
+
+    def test_own_dataset_name_as_qualifier_resolves(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(orders_metrics=[_ossie_metric("total", "SUM(orders.amount)")])
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.issues == []
+        (metric,) = result.output.metrics
+        params = metric.type_params.metric_aggregation_params
+        assert params is not None
+        assert params.semantic_model == "orders"
+
+    @pytest.mark.parametrize(
+        "expression",
+        ["SUM(returns.amount)", "SUM(typo.amount)", "SUM(source.amount - returns.amount)"],
+        ids=["other_dataset", "unknown_qualifier", "mixed_with_other_dataset"],
+    )
+    def test_other_qualifier_is_dropped_with_issue(self, expression: str) -> None:
+        """A dataset metric resolves within its dataset, so no other qualifier can name it."""
+        doc = _ossie_doc(datasets=self._orders_and_returns(orders_metrics=[_ossie_metric("total", expression)]))
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.output.metrics == []
+        assert result.issues == [ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "orders.total")]
+
+    @pytest.mark.parametrize("field_name", ["source", "SOURCE"])
+    def test_field_named_source_hides_source_columns(self, field_name: str) -> None:
+        """Then `source` names the field, and `source.amount` is not a source column."""
+        doc = _ossie_doc(
+            datasets=[
+                _ossie_dataset(
+                    "orders",
+                    fields=[_ossie_field("order_id"), _ossie_field(field_name), _ossie_field("amount")],
+                    primary_key=["order_id"],
+                    metrics=[_ossie_metric("total", "SUM(source.amount)")],
+                )
+            ]
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.output.metrics == []
+        assert result.issues == [ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "orders.total")]
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "AGG(source.total_revenue)",
+            "agg(SOURCE.total_revenue)",
+            "AGG(source.total_revenue) / COUNT(DISTINCT order_id)",
+            "SUM(amount) / NULLIF(AGG(source.total_revenue), 0)",
+            "COALESCE(AGG(source.total_revenue), 0)",
+        ],
+        ids=["alone", "case_insensitive", "ratio_numerator", "ratio_denominator", "scalar_wrapper"],
+    )
+    def test_source_measure_is_dropped_with_issue(self, expression: str) -> None:
+        """`AGG(source.measure)` needs a measure relation as the source (apache/ossie#726).
+
+        A MetricFlow semantic model reads a plain table, and the spec forbids replacing
+        AGG with an ordinary aggregate, so the metric is dropped.
+        """
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(
+                orders_metrics=[_ossie_metric("revenue", expression, dialect=OssieDialect.OSSIE_SQL_2026)]
+            )
+        )
+        result = OssieToMSIConverter().convert(doc)
+
+        assert result.output.metrics == []
+        assert result.issues == [ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "orders.revenue")]
+
+
 class TestOssieToMSIDialectSelection:
     @pytest.mark.parametrize(
         "order",
@@ -1969,3 +2284,211 @@ class TestOssieToMSIRoundTrip:
             "net_sales": "SUM(orders.gross - orders.tax)",
             "tax_or_zero": "SUM(COALESCE(orders.tax, 0))",
         }
+
+
+class TestJoinedFilterConditions:
+    """Conditions on a related dataset become MetricFlow filters through the relationship's entity."""
+
+    def test_joined_filter_preserves_token_like_string_literals(self) -> None:
+        condition = "customers.region = 'ossie_ref_0' OR customers.region = 'ossie_ref_1'"
+        doc = self._doc(f"SUM(CASE WHEN {condition} THEN orders.amount END)")
+        result, metric = self._converted(doc)
+
+        assert metric is not None
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('customer_id__region') }} = 'ossie_ref_0' OR "
+            "{{ Dimension('customer_id__region') }} = 'ossie_ref_1'"
+        ]
+        returned = MSIToOssieConverter().convert(result.output).output
+        expression = returned.metrics[0].expression
+        text = expression.sql or expression.nonportable_dialects[0].expression
+        assert {literal.this for literal in sqlglot.parse_one(text).find_all(sqlglot.exp.Literal)} == {
+            "ossie_ref_0", "ossie_ref_1"
+        }
+
+    def test_joined_filter_handles_more_than_ten_references(self) -> None:
+        condition = " OR ".join(f"customers.region = 'region_{index}'" for index in range(11))
+        _, metric = self._converted(self._doc(f"SUM(CASE WHEN {condition} THEN orders.amount END)"))
+
+        assert metric is not None
+        expected = " OR ".join(
+            "{{ Dimension('customer_id__region') }} = 'region_%s'" % index for index in range(11)
+        )
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [expected]
+
+    def test_joined_filter_follows_equivalent_reverse_one_to_many(self) -> None:
+        doc = self._doc("SUM(CASE WHEN customers.region = 'EMEA' THEN orders.amount END)")
+        doc.relationships[0] = doc.relationships[0].model_copy(update={
+            "from_dataset": "customers", "to": "orders",
+            "cardinality": OssieCardinality.ONE_TO_MANY,
+        })
+        result, metric = self._converted(doc)
+
+        assert metric is not None
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('customer_id__region') }} = 'EMEA'"
+        ]
+        returned = MSIToOssieConverter().convert(result.output).output
+        assert len(returned.metrics) == 1
+        expression = returned.metrics[0].expression
+        text = expression.sql or expression.nonportable_dialects[0].expression
+        assert text == (
+            "SUM(CASE WHEN customers.region = 'EMEA' THEN orders.amount END)"
+        )
+
+    @staticmethod
+    def _doc(
+        expression: str,
+        *,
+        with_relationship: bool = True,
+        primary_entity: Optional[str] = "order",
+        second_relationship: bool = False,
+    ):
+        dbt_data: dict = {"defaults": {"agg_time_dimension": "ordered_at"}}
+        if primary_entity:
+            dbt_data["primary_entity"] = primary_entity
+        orders = _ossie_dataset(
+            "orders",
+            fields=[
+                _ossie_field("customer_id"),
+                _ossie_field("ordered_at", is_time=True),
+                _ossie_field("channel"),
+                _ossie_field("amount"),
+            ],
+            nonportable_extensions=[OssieNonportableExtension(vendor_name="DBT", data=dbt_data)],
+        )
+        customers = _ossie_dataset(
+            "customers",
+            fields=[
+                _ossie_field("customer_id"),
+                _ossie_field("region", "region_code"),
+                _ossie_field("first_order_on", is_time=True),
+            ],
+            primary_key=["customer_id"],
+            nonportable_extensions=[],
+        )
+        relationships = (
+            [_ossie_relationship("orders_customers", "orders", "customers", ["customer_id"], ["customer_id"])]
+            if with_relationship
+            else []
+        )
+        if second_relationship:
+            relationships.append(
+                _ossie_relationship("orders_sellers", "orders", "customers", ["channel"], ["customer_id"])
+            )
+        relationships = relationships or None
+        return _ossie_doc(
+            datasets=[orders, customers],
+            metrics=[_ossie_metric("filtered_revenue", expression)],
+            relationships=relationships,
+        )
+
+    @staticmethod
+    def _converted(doc: OssieSemanticModel):
+        result = OssieToMSIConverter().convert(doc)
+        metric = next((m for m in result.output.metrics if m.name == "filtered_revenue"), None)
+        return result, metric
+
+    def test_condition_on_a_related_dataset_becomes_a_filter(self) -> None:
+        _, metric = self._converted(
+            self._doc(
+                "SUM(CASE WHEN (customers.region = 'EMEA') AND (orders.channel = 'web') THEN orders.amount END)"
+            )
+        )
+
+        assert metric is not None
+        assert metric.type_params.metric_aggregation_params.semantic_model == "orders"
+        assert metric.type_params.expr == "CASE WHEN channel = 'web' THEN amount END"
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('customer_id__region') }} = 'EMEA'"
+        ]
+
+    def test_bare_condition_and_related_time_dimension(self) -> None:
+        _, metric = self._converted(
+            self._doc(
+                "SUM(CASE WHEN (customers.region) AND (orders.ordered_at >= customers.first_order_on)"
+                " THEN orders.amount END)"
+            )
+        )
+
+        assert metric is not None
+        assert metric.type_params.expr == "amount"
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('customer_id__region') }}",
+            "{{ TimeDimension('metric_time', 'day') }} >= {{ TimeDimension('customer_id__first_order_on', 'day') }}",
+        ]
+
+    def test_own_column_compared_with_a_related_one_uses_the_primary_entity(self) -> None:
+        result, metric = self._converted(
+            self._doc("SUM(CASE WHEN orders.channel = customers.region THEN orders.amount END)")
+        )
+
+        assert metric is not None
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('order__channel') }} = {{ Dimension('customer_id__region') }}"
+        ]
+        orders = next(sm for sm in result.output.semantic_models if sm.name == "orders")
+        assert orders.primary_entity == "order"
+
+    def test_related_dataset_without_a_relationship_is_still_dropped(self) -> None:
+        result, metric = self._converted(
+            self._doc("SUM(CASE WHEN customers.region = 'EMEA' THEN orders.amount END)", with_relationship=False)
+        )
+
+        assert metric is None
+        assert ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "filtered_revenue") in result.issues
+
+    def test_own_column_in_a_joined_condition_without_a_primary_entity_is_still_dropped(self) -> None:
+        result, metric = self._converted(
+            self._doc(
+                "SUM(CASE WHEN orders.channel = customers.region THEN orders.amount END)", primary_entity=None
+            )
+        )
+
+        assert metric is None
+        assert ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "filtered_revenue") in result.issues
+
+    def test_round_trip_keeps_a_metric_filtered_through_an_entity(self) -> None:
+        doc = self._doc("SUM(CASE WHEN customers.region = 'EMEA' THEN orders.amount END)")
+        manifest = OssieToMSIConverter().convert(doc).output
+        again = OssieToMSIConverter().convert(MSIToOssieConverter().convert(manifest).output)
+
+        metric = next(m for m in again.output.metrics if m.name == "filtered_revenue")
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('customer_id__region') }} = 'EMEA'"
+        ]
+        assert not SemanticManifestValidator().validate_semantic_manifest(again.output).errors
+
+    @pytest.mark.parametrize(
+        "condition",
+        [
+            "customers.region = 'EMEA'",
+            "public.customers.region = 'EMEA'",  # the dataset name with its schema
+        ],
+    )
+    def test_related_column_named_by_dataset_and_field_becomes_a_filter(self, condition: str) -> None:
+        _, metric = self._converted(self._doc(f"SUM(CASE WHEN {condition} THEN orders.amount END)"))
+
+        assert metric is not None
+        assert [f.where_sql_template for f in metric.filter.where_filters] == [
+            "{{ Dimension('customer_id__region') }} = 'EMEA'"
+        ]
+
+    @pytest.mark.parametrize(
+        ("condition", "second_relationship"),
+        [
+            ("c.region = 'EMEA'", False),  # an alias no dataset is named: an Ossie metric has no FROM
+            ("customers.region = 'EMEA'", True),  # the dataset joined twice: which join is not said
+            ("customers.region_code = 'EMEA'", False),  # the source column, not the declared field name
+            ("CUSTOMERS.REGION = 'EMEA'", False),  # not the declared names as written
+        ],
+    )
+    def test_unresolvable_related_column_is_still_dropped(self, condition: str, second_relationship: bool) -> None:
+        result, metric = self._converted(
+            self._doc(
+                f"SUM(CASE WHEN {condition} THEN orders.amount END)", second_relationship=second_relationship
+            )
+        )
+
+        assert metric is None
+        assert ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "filtered_revenue") in result.issues
