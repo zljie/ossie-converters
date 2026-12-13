@@ -44,7 +44,7 @@ jobs:
           from metricflow.protocols.sql_client import SqlEngine
           from metricflow.sql.render.duckdb_renderer import DuckDbSqlPlanRenderer
           from metricflow_semantics.model.semantic_manifest_lookup import SemanticManifestLookup
-          from metricflow_semantic_interfaces.implementations.semantic_manifest import PydanticSemanticManifest
+          from metricflow_semantics.model.dbt_manifest_parser import parse_manifest_from_dbt_generated_manifest
 
           print("VERSIONS", version("metricflow"), version("duckdb"))
           path = Path("../procurement-source/examples/procurement_fulfillment.semantic_model.yaml")
@@ -106,7 +106,7 @@ jobs:
               for metadata in ("original","removed"):
                   payload=json.loads(manifest.json(by_alias=True,exclude_none=True))
                   if metadata=="removed": payload=without_meta(payload)
-                  native=PydanticSemanticManifest.parse_obj(payload)
+                  native=parse_manifest_from_dbt_generated_manifest(json.dumps(payload))
                   engine=MetricFlowEngine(SemanticManifestLookup(native),ExplainClient())
                   dims=[d.dunder_name for d in engine.simple_dimensions_for_metrics(metric_names)]
                   print("NATIVE_DIMENSIONS",direction,metadata,dims)
