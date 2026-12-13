@@ -107,6 +107,7 @@ def test_from_databricks_keeps_a_portable_model():
 )
 def test_from_databricks_reports_entries_it_cannot_read(dialects):
     """A schema-valid dialect name must not silently leave the portable expression missing."""
+
     def expression(sql):
         return {
             "nonportable_dialects": [
@@ -117,18 +118,23 @@ def test_from_databricks_reports_entries_it_cannot_read(dialects):
     model = {
         "version": "0.3.0.dev0",
         "name": "missing_portable",
-        "datasets": [{
-            "name": "f", "source": "physical_fact",
-            "fields": [{"name": "x", "expression": expression("x")}],
-            "metrics": [{"name": "total", "expression": expression("SUM(x)")}],
-        }],
+        "datasets": [
+            {
+                "name": "f",
+                "source": "physical_fact",
+                "fields": [{"name": "x", "expression": expression("x")}],
+                "metrics": [{"name": "total", "expression": expression("SUM(x)")}],
+            }
+        ],
         "metrics": [{"name": "grand_total", "expression": expression("SUM(f.x)")}],
     }
     result = convert_ossie_model_from_databricks(model)
     assert yaml.safe_load(result.value) == model
     assert len(result.warnings) == 3
     assert {warning.path for warning in result.warnings} == {
-        "datasets[f].fields[x]", "datasets[f].metrics[total]", "metrics[grand_total]",
+        "datasets[f].fields[x]",
+        "datasets[f].metrics[total]",
+        "metrics[grand_total]",
     }
     for warning in result.warnings:
         assert warning.code == WarningCode.PORTABLE_EXPRESSION_MISSING
@@ -145,9 +151,15 @@ def test_from_databricks_does_not_warn_for_unused_unknown_entry(portable):
     else:
         expression["nonportable_dialects"].append({"dialect": "DATABRICKS", "expression": "x"})
     model = {
-        "version": "0.3.0.dev0", "name": "has_portable",
-        "datasets": [{"name": "f", "source": "physical_fact",
-                      "fields": [{"name": "x", "expression": expression}]}],
+        "version": "0.3.0.dev0",
+        "name": "has_portable",
+        "datasets": [
+            {
+                "name": "f",
+                "source": "physical_fact",
+                "fields": [{"name": "x", "expression": expression}],
+            }
+        ],
     }
     result = convert_ossie_model_from_databricks(model)
     assert result.warnings == []
@@ -164,10 +176,17 @@ def test_from_databricks_keeps_an_existing_portable_dialect_entry(unknown_entry,
     if unknown_entry:
         entries.insert(0, {"dialect": "DATABRICKS_SQL", "expression": "unread_text"})
     model = {
-        "version": "0.3.0.dev0", "name": "has_portable_entry",
-        "datasets": [{"name": "f", "source": "physical_fact", "fields": [
-            {"name": "x", "expression": {"nonportable_dialects": entries}},
-        ]}],
+        "version": "0.3.0.dev0",
+        "name": "has_portable_entry",
+        "datasets": [
+            {
+                "name": "f",
+                "source": "physical_fact",
+                "fields": [
+                    {"name": "x", "expression": {"nonportable_dialects": entries}},
+                ],
+            }
+        ],
     }
     result = convert_ossie_model_from_databricks(model)
     assert yaml.safe_load(result.value) == model
@@ -180,4 +199,3 @@ def test_from_databricks_keeps_an_existing_portable_dialect_entry(unknown_entry,
         assert result.warnings[0].path == "datasets[f].fields[x]"
     else:
         assert result.warnings == []
-
