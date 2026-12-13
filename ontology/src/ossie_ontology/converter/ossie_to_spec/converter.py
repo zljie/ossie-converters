@@ -89,7 +89,7 @@ class OssieToSpecConverter:
             description=model.description,
             ai_context=model.ai_context,
             requires=[f.raw_expr for f in ont.requires] or None,
-            ontology=_convert_ontology_concepts(ont),
+            concepts=_convert_ontology_concepts(ont),
             ontology_mappings=ontology_mappings or None,
             annotations=model.annotations,
             prefixes=model.prefixes or None,
@@ -122,7 +122,7 @@ def _convert_concept(concept: Concept, rels: list[Relationship]) -> OssieConcept
     extends = [p.name for p in concept.extends] if concept.extends else None
 
     return OssieConceptComponent(
-        concept=concept.name,
+        name=concept.name,
         type=OssieConceptType(concept.type.value),
         description=concept.description,
         extends=extends,
@@ -180,6 +180,7 @@ def _convert_dataset(ds: Dataset) -> OssieDataset:
     return OssieDataset(
         name=ds.name,
         source=ds.source,
+        metrics=[_convert_metric(metric) for metric in ds.metrics] or None,
         primary_key=ds.primary_key,
         unique_keys=ds.unique_keys,
         description=ds.description,
@@ -218,6 +219,7 @@ def _convert_dimension(dim: Dimension | None) -> OssieDimension | None:
 def _convert_join_path(jp: JoinPath) -> OssieRelationship:
     return OssieRelationship(
         name=jp.name,
+        cardinality=jp.cardinality,
         from_dataset=jp.from_dataset.name,
         to=jp.to_dataset.name,
         from_columns=[from_col.name for from_col in jp.from_columns],
@@ -230,6 +232,8 @@ def _convert_join_path(jp: JoinPath) -> OssieRelationship:
 def _convert_metric(metric: Metric) -> OssieMetric:
     return OssieMetric(
         name=metric.name,
+        display_name=metric.display_name,
+        extended_metadata=metric.extended_metadata,
         expression=_convert_expression(metric.expression),
         description=metric.description,
         ai_context=metric.ai_context,

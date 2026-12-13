@@ -120,7 +120,7 @@ class SpecToOssieConverter:
 
     def _populate_ontology(self, ontology: OntologyComponent, spec: OssieOntologyModel) -> None:
 
-        concept_specs = {cc.concept: cc for cc in spec.ontology}
+        concept_specs = {cc.name: cc for cc in spec.concepts}
         sorted_names = self._sort_spec_dependency_graph(list(concept_specs.values()))
         for name in sorted_names:
             concept_spec = concept_specs[name]
@@ -135,7 +135,7 @@ class SpecToOssieConverter:
                     extends.append(parent)
             ontology.add_concept(
                 Concept(
-                    name=concept_spec.concept,
+                    name=concept_spec.name,
                     type=ConceptType.from_value(concept_spec.type.value),
                     description=concept_spec.description,
                     extends=extends,
@@ -144,16 +144,16 @@ class SpecToOssieConverter:
                 )
             )
 
-        for concept_component in spec.ontology:
-            container = ontology.lookup_concept(concept_component.concept)
+        for concept_component in spec.concepts:
+            container = ontology.lookup_concept(concept_component.name)
             if container is None:
-                raise ValueError(f"Internal: container concept '{concept_component.concept}' not found")
+                raise ValueError(f"Internal: container concept '{concept_component.name}' not found")
             for rel_spec in concept_component.relationships or []:
                 self._convert_relationship(ontology, container, rel_spec)
 
         # Identifiers: now that all relationships exist, resolve identify_by.
-        for concept_component in spec.ontology:
-            concept = ontology.lookup_concept(concept_component.concept)
+        for concept_component in spec.concepts:
+            concept = ontology.lookup_concept(concept_component.name)
             if concept is None:
                 continue
             identifiers: dict[str, Relationship] = {}
@@ -169,8 +169,8 @@ class SpecToOssieConverter:
             concept.set_identify_by(identifiers)
 
         # Formulas: derived_by + requires (after concepts/relationships exist).
-        for concept_component in spec.ontology:
-            concept = ontology.lookup_concept(concept_component.concept)
+        for concept_component in spec.concepts:
+            concept = ontology.lookup_concept(concept_component.name)
             if concept is None:
                 continue
             for raw in concept_component.requires or []:
@@ -479,7 +479,7 @@ class SpecToOssieConverter:
         nodes: list[str] = []
         edges: list[tuple[str, str]] = []
         for concept in concepts:
-            name = concept.concept
+            name = concept.name
             nodes.append(name)
             if concept.extends:
                 for ext in concept.extends:
@@ -582,6 +582,7 @@ def _convert_dataset(ds: OssieDataset) -> Dataset:
     return Dataset(
         name=ds.name,
         source=ds.source,
+        metrics=[_convert_metric(metric) for metric in ds.metrics or []],
         fields=fields,
         primary_key=ds.primary_key,
         unique_keys=ds.unique_keys,
@@ -616,6 +617,7 @@ def _convert_join_path(jp: OssieRelationship, lm: SemanticModel) -> JoinPath:
         to_columns.append(field)
     return JoinPath(
         name=jp.name,
+        cardinality=jp.cardinality,
         from_dataset=from_dataset,
         to_dataset=to_dataset,
         from_columns=from_columns,
@@ -628,6 +630,8 @@ def _convert_join_path(jp: OssieRelationship, lm: SemanticModel) -> JoinPath:
 def _convert_metric(m: OssieMetric) -> Metric:
     return Metric(
         name=m.name,
+        display_name=m.display_name,
+        extended_metadata=m.extended_metadata,
         expression=_convert_expression(m.expression),
         description=m.description,
         ai_context=m.ai_context,
