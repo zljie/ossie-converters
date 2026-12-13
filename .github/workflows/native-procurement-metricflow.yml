@@ -1,0 +1,132 @@
+name: Native procurement MetricFlow verification
+on:
+  push:
+    branches: [ci/native-procurement-20261213]
+permissions:
+  contents: read
+jobs:
+  metricflow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: fe35c5c1c5fa4763e87836b10c66c423fa84fe15
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/OSI
+          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
+          path: procurement-source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Run native MetricFlow compiler and DuckDB on exact procurement source with explicit materialization
+        working-directory: dbt
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          git -C ../procurement-source rev-parse HEAD
+          git -C ../ossie rev-parse HEAD
+          uv sync
+          uv run --with duckdb python - <<'PY'
+          import copy, hashlib, json, math
+          from pathlib import Path
+          from importlib.metadata import version
+          import duckdb, yaml
+          from ossie import OssieSemanticModel
+          from ossie_dbt.ossie_to_msi import OssieToMSIConverter
+          from metricflow.engine.metricflow_engine import MetricFlowEngine, MetricFlowQueryRequest
+          from metricflow.protocols.sql_client import SqlEngine
+          from metricflow.sql.render.duckdb_renderer import DuckDbSqlPlanRenderer
+          from metricflow_semantics.model.semantic_manifest_lookup import SemanticManifestLookup
+          from metricflow_semantic_interfaces.implementations.semantic_manifest import PydanticSemanticManifest
+
+          print("VERSIONS", version("metricflow"), version("duckdb"))
+          path = Path("../procurement-source/examples/procurement_fulfillment.semantic_model.yaml")
+          original = yaml.safe_load(path.read_text())
+          source = original["datasets"][0]["source"]
+          print("ORIGINAL_SOURCE_SHA256", hashlib.sha256(source.encode()).hexdigest())
+          print("ORIGINAL_MODEL_SHA256", hashlib.sha256(path.read_bytes()).hexdigest())
+          assert original["datasets"][0]["name"] == "order_lines"
+
+          con = duckdb.connect()
+          con.execute("""CREATE SCHEMA procurement;
+          CREATE TABLE procurement.suppliers(supplier_id VARCHAR PRIMARY KEY,supplier_code VARCHAR UNIQUE,supplier_name VARCHAR);
+          INSERT INTO procurement.suppliers VALUES ('S01','V01','North Supply'),('S02','V02','South Supply');
+          CREATE TABLE procurement.order_lines(line_id VARCHAR PRIMARY KEY,supplier_code VARCHAR,status VARCHAR,planned_receipt_date DATE,item_code VARCHAR,ordered_qty INTEGER,accepted_qty INTEGER);
+          INSERT INTO procurement.order_lines VALUES
+          ('A','V01','confirmed','2026-11-01','M01',100,90),('B','V01','confirmed','2026-11-30','M01',50,55),
+          ('C','V01','received','2026-11-15','M01',20,0),('D','V02','confirmed','2026-11-15','M01',100,105),
+          ('E','V01','confirmed','2026-12-01','M01',10,15),('F','V01','confirmed','2026-10-31','M01',0,0);
+          CREATE SCHEMA procurement_test;
+          CREATE TABLE procurement_test.time_spine AS
+          SELECT CAST(d AS DATE) date_day FROM generate_series(DATE '2026-10-31', DATE '2026-12-01', INTERVAL 1 DAY) AS t(d);
+          """)
+          con.execute("CREATE TABLE procurement_test.order_lines_model AS " + source)
+          assert con.execute("SELECT COUNT(*) FROM procurement_test.time_spine").fetchone()[0] == 32
+
+          class ExplainClient:
+              sql_engine_type = SqlEngine.DUCKDB
+              sql_plan_renderer = DuckDbSqlPlanRenderer()
+              def render_bind_parameter_key(self, key): return "$" + key
+              def query(self,*args,**kwargs): raise AssertionError("Use actual engine explain SQL with DuckDB")
+              execute = dry_run = query
+              def close(self): pass
+
+          def without_meta(obj):
+              if isinstance(obj,dict):
+                  return {k:without_meta(v) for k,v in obj.items() if k!="meta"}
+              if isinstance(obj,list): return [without_meta(x) for x in obj]
+              return obj
+
+          results=[]
+          for direction in ("ManyToOne","OneToMany"):
+              model=copy.deepcopy(original)
+              model["datasets"][0]["source"]="procurement_test.order_lines_model"
+              model["datasets"][0].setdefault("nonportable_extensions",[]).append(
+                  {"vendor_name":"DBT","data":{"defaults":{"agg_time_dimension":"planned_receipt_date"}}})
+              model.setdefault("nonportable_extensions",[]).append({"vendor_name":"DBT","data":{"time_spines":[{
+                  "node_relation":{"schema_name":"procurement_test","alias":"time_spine"},
+                  "primary_column":{"name":"date_day","time_granularity":"day"}}]}})
+              if direction=="OneToMany":
+                  rel=model["relationships"][0]
+                  rel["from"],rel["to"]=rel["to"],rel["from"]
+                  rel["from_columns"],rel["to_columns"]=rel["to_columns"],rel["from_columns"]
+                  rel["cardinality"]="OneToMany"
+              converted=OssieToMSIConverter().convert(OssieSemanticModel.model_validate(model))
+              print("CONVERSION_ISSUES",direction,[str(x) for x in converted.issues])
+              manifest=converted.output
+              metric_names=["eligible_lines","distinct_eligible_lines","accepted_units","ordered_units","fulfillment_pct"]
+              print("MANIFEST_METRICS",direction,[m.name for m in manifest.metrics])
+              for metadata in ("original","removed"):
+                  payload=json.loads(manifest.json(by_alias=True,exclude_none=True))
+                  if metadata=="removed": payload=without_meta(payload)
+                  native=PydanticSemanticManifest.parse_obj(payload)
+                  engine=MetricFlowEngine(SemanticManifestLookup(native),ExplainClient())
+                  dims=[d.dunder_name for d in engine.simple_dimensions_for_metrics(metric_names)]
+                  print("NATIVE_DIMENSIONS",direction,metadata,dims)
+                  supplier=next(d for d in dims if d.endswith("__supplier_name") or d=="supplier_name")
+                  req=MetricFlowQueryRequest.create(metric_names=metric_names,group_by_names=[supplier,"metric_time__month"])
+                  statement=engine.explain(req).sql_statement
+                  print("NATIVE_GENERATED_SQL",direction,metadata,statement.sql)
+                  cursor=con.execute(statement.sql)
+                  columns=[x[0] for x in cursor.description]
+                  records=[dict(zip(columns,row)) for row in cursor.fetchall()]
+                  print("NATIVE_ROWS",direction,metadata,json.dumps(records,default=str))
+                  supplier_col=next(c for c in columns if c.endswith("supplier_name"))
+                  month_col=next(c for c in columns if c.startswith("metric_time"))
+                  assert len(records)==4,records
+                  north=next(r for r in records if r[supplier_col]=="North Supply" and str(r[month_col]).startswith("2026-11"))
+                  assert north["eligible_lines"]==north["distinct_eligible_lines"]==2,north
+                  assert north["accepted_units"]==145 and north["ordered_units"]==150,north
+                  assert math.isclose(north["fulfillment_pct"],100*145/150,rel_tol=1e-8),north
+                  zero=next(r for r in records if r[supplier_col]=="North Supply" and str(r[month_col]).startswith("2026-10"))
+                  assert zero["ordered_units"]==0 and zero["fulfillment_pct"] is None,zero
+                  results.append([direction,metadata])
+          print("NATIVE_METRICFLOW_PASS",json.dumps(results))
+          PY
