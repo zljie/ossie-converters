@@ -86,3 +86,128 @@ jobs:
           cd dbt
           uv sync
           uv run pytest -q
+      - name: Record tested tree and exact blobs for durable source delivery
+        run: |
+          python - <<'PY'
+          import base64,json,subprocess
+          def git(*args):return subprocess.check_output(["git",*args])
+          base="fe35c5c1c5fa4763e87836b10c66c423fa84fe15"
+          print("DELIVERY_BASE",base,git("rev-parse",base+"^{tree}").decode().strip())
+          print("DELIVERY_TREE",git("rev-parse","HEAD^{tree}").decode().strip())
+          for raw in git("diff","--raw","--no-abbrev","--no-renames",base,"HEAD","--","dbt").decode().splitlines():
+              meta,path=raw.split("\t",1)
+              oldmode,newmode,oldsha,newsha,status=meta[1:].split()
+              print("DELIVERY_ENTRY",json.dumps({"path":path,"mode":newmode,"sha":newsha,"status":status},separators=(",",":")))
+              if newmode=="000000" or newmode=="160000":continue
+              data=base64.b64encode(git("show","HEAD:"+path)).decode()
+              for i in range(0,len(data),4000):
+                  print("DELIVERY_BLOB",json.dumps({"path":path,"sha":newsha,"offset":i,"data":data[i:i+4000]},separators=(",",":")))
+          PY
+      - name: Validate integrated dbt against latest official Core pin
+        run: |
+          git -C ossie fetch --no-tags https://github.com/apache/ossie.git b77c8116a731228544f34d420d44d17525bf26d9
+          git -C ossie checkout b77c8116a731228544f34d420d44d17525bf26d9
+          git -C ossie rev-parse HEAD
+          cd dbt
+          uv sync
+          uv run pytest -q
+  ontology-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: apache/ossie-converters
+          ref: cb0b1ff0568db4306386eff9f9080c8d85bdb145
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Merge exact community candidates
+        run: |
+          git config user.name "Ossie fork verification"
+          git config user.email "verification@example.invalid"
+          git fetch --no-tags https://github.com/apache/ossie-converters.git refs/pull/415/head:refs/remotes/qualification/pr415 refs/pull/497/head:refs/remotes/qualification/pr497
+          test "$(git rev-parse qualification/pr415)" = f5b7d0576eb3594e649fa5ea16fec565ecd56fd5
+          test "$(git rev-parse qualification/pr497)" = d825c0aa780d0eb3f30e26fbbfa9b569d63c3baa
+          for sha in f5b7d0576eb3594e649fa5ea16fec565ecd56fd5 d825c0aa780d0eb3f30e26fbbfa9b569d63c3baa; do
+            if ! git merge --no-edit "$sha"; then
+              git status --short
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
+          done
+          git -C ossie fetch --no-tags https://github.com/apache/ossie.git b77c8116a731228544f34d420d44d17525bf26d9
+          git -C ossie checkout b77c8116a731228544f34d420d44d17525bf26d9
+      - name: Fix internal portable expression selector and invalid negative fixture
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("ontology/src/ossie_ontology/model.py")
+          s=p.read_text()
+          token="OssieDialect.OSSIE_SQL_2026.value"
+          assert s.count(token)==2
+          s=s.replace(token,'"OSSIE_SQL_2026"')
+          s=s.replace("from ossie.models import OssieAIContext, OssieDialect, OssieVersion","from ossie.models import OssieAIContext, OssieVersion")
+          p.write_text(s)
+          p=Path("ontology/tests/spec/test_parser.py")
+          s=p.read_text()
+          old='{"concept": "StoreCode", "type": "ValueType", "extends": ["String"]}'
+          # Change only the stale declaration inside the existing pattern matching test.
+          start=s.index("def test_pattern_matching_mapping_is_rejected(")
+          assert old in s[start:]
+          s=s[:start]+s[start:].replace(old,old.replace('"concept"','"name"'),1)
+          p.write_text(s)
+          PY
+          git diff -- ontology
+          git add ontology ossie
+          git commit -m "Verify concepts migration with portable runtime selector and valid negative fixture"
+          git rev-parse HEAD HEAD^{tree}
+          git -C ossie rev-parse HEAD
+      - name: Ontology complete tests
+        working-directory: ontology
+        run: |
+          uv sync
+          uv run pytest -q
+      - name: SHACL complete tests
+        if: always()
+        working-directory: shacl
+        run: |
+          uv sync
+          uv run pytest -q
+      - name: Record tested tree and exact blobs for durable source delivery
+        run: |
+          python - <<'PY'
+          import base64,json,subprocess
+          def git(*args):return subprocess.check_output(["git",*args])
+          base="cb0b1ff0568db4306386eff9f9080c8d85bdb145"
+          print("DELIVERY_BASE",base,git("rev-parse",base+"^{tree}").decode().strip())
+          print("DELIVERY_TREE",git("rev-parse","HEAD^{tree}").decode().strip())
+          for raw in git("diff","--raw","--no-abbrev","--no-renames",base,"HEAD","--").decode().splitlines():
+              meta,path=raw.split("\t",1)
+              oldmode,newmode,oldsha,newsha,status=meta[1:].split()
+              print("DELIVERY_ENTRY",json.dumps({"path":path,"mode":newmode,"sha":newsha,"status":status},separators=(",",":")))
+              if newmode=="000000" or newmode=="160000":continue
+              data=base64.b64encode(git("show","HEAD:"+path)).decode()
+              for i in range(0,len(data),4000):
+                  print("DELIVERY_BLOB",json.dumps({"path":path,"sha":newsha,"offset":i,"data":data[i:i+4000]},separators=(",",":")))
+          PY
+      - name: Execute remaining affected converter suites without hiding failures
+        if: always()
+        run: |
+          rc=0
+          for name in linkml owl rdfs celonis nvidia orionbelt palantir relationalai; do
+            echo "T5_PATH_START $name"
+            if (cd "$name" && uv sync && uv run pytest -q); then
+              echo "T5_PATH_PASS $name"
+            else
+              echo "T5_PATH_FAIL $name"
+              rc=1
+            fi
+          done
+          exit "$rc"
