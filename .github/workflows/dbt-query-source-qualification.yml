@@ -1,0 +1,48 @@
+name: SQL source rejection qualification
+on:
+  push:
+    branches: [ci/dbt-query-source-20261213]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b06db012e4e6b4cc8e003920f3452680dc1037b0
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Exact candidate and pinned Core
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          git -C ossie rev-parse HEAD
+      - name: Sync dependencies
+        working-directory: dbt
+        run: uv sync
+      - name: Confirm negative control on original implementation
+        run: |
+          git show b06db012e4e6b4cc8e003920f3452680dc1037b0:dbt/tests/test_ossie_to_msi.py > /tmp/guard-tests.py
+          git checkout 509d9c3f41a4b86055fab546ab2455eb59ccaa2c -- dbt/src/ossie_dbt/ossie_to_msi.py dbt/src/ossie_dbt/cli.py
+          cp /tmp/guard-tests.py dbt/tests/test_ossie_to_msi.py
+          cd dbt
+          set +e
+          uv run pytest tests/test_ossie_to_msi.py -k query_source_requires_physical_binding -q
+          rc=$?
+          set -e
+          test "$rc" -eq 1
+      - name: Restore exact candidate
+        run: |
+          git checkout b06db012e4e6b4cc8e003920f3452680dc1037b0 -- dbt/src/ossie_dbt/ossie_to_msi.py dbt/src/ossie_dbt/cli.py dbt/tests/test_ossie_to_msi.py
+          git diff --exit-code b06db012e4e6b4cc8e003920f3452680dc1037b0 -- dbt
+      - name: Full dbt regression
+        working-directory: dbt
+        run: uv run pytest
