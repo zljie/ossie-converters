@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: cb0b1ff0568db4306386eff9f9080c8d85bdb145
+          ref: 119c881cc33205f400192249645ab7e03d21a879
           submodules: true
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -32,7 +32,7 @@ jobs:
           git rev-parse HEAD HEAD^{tree}
           git -C ../procurement-source rev-parse HEAD
           uv sync
-          # The full offline suite already passed on this exact source in run 49131176687.
+          uv run pytest -q
           uv run python - <<'PY'
           from pathlib import Path
           import yaml, copy, hashlib
@@ -113,7 +113,7 @@ jobs:
           def member(category,suffix):
               items=[x["name"] for x in view[category] if x["name"].split(".")[-1]==suffix]
               if not items:
-                  items=[x["name"] for x in view[category] if x["name"].endswith("_"+suffix)]
+                  items=[x["name"] for x in view[category] if x["name"].split(".")[-1] in ("order_lines_"+suffix,"suppliers_"+suffix)]
               assert len(items)==1,(category,suffix,items)
               return items[0]
           names=["eligible_lines","distinct_eligible_lines","accepted_units","ordered_units","fulfillment_pct"]
