@@ -1253,7 +1253,7 @@ class TestOssieToMSIDatasetScopedMetrics:
         """
         doc = _ossie_doc(
             datasets=self._orders_and_returns(
-                orders_metrics=[_ossie_metric("revenue", expression, dialect=OssieDialect.OSSIE_SQL_2026)]
+                orders_metrics=[OssieMetric(name="revenue", expression=OssieExpression(sql=expression))]
             )
         )
         result = OssieToMSIConverter().convert(doc)
