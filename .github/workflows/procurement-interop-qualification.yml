@@ -40,7 +40,7 @@ jobs:
           python - <<'PY'
           import base64, json, subprocess
           base = "509d9c3f41a4b86055fab546ab2455eb59ccaa2c"
-          paths = subprocess.check_output(["git", "diff", "--name-only", "-z", base, "HEAD", "--", "dbt"]).decode().strip("\\0").split("\\0")
+          paths = subprocess.check_output(["git", "diff", "--name-only", "-z", base, "HEAD", "--", "dbt"]).decode().split(chr(0))
           for path in paths:
               if not path:
                   continue
