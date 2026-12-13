@@ -103,8 +103,8 @@ jobs:
                       error=e.read().decode();print("HTTP",e.code,error)
                       if e.code==400:raise AssertionError(error)
                   except (urllib.error.URLError,TimeoutError,ConnectionError) as e:
-                  error=str(e)
-                  print('CUBE_CONNECTION_RETRY',path,i,error)
+                      error=str(e)
+                      print('CUBE_CONNECTION_RETRY',path,i,error)
                   time.sleep(2)
               raise RuntimeError(error)
           meta=call("meta");print("CUBE_NATIVE_META",direction,json.dumps(meta))
