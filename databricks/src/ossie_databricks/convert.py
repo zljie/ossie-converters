@@ -76,7 +76,20 @@ def _fill(owner: dict[str, Any], path: str, dataset_metric: bool, result: Result
     expression = owner["expression"]
     entries = list(expression.get("nonportable_dialects") or [])
     text = next((e["expression"] for e in entries if e["dialect"] == DATABRICKS), None)
-    if expression.get("sql") or text is None:
+    if expression.get("sql"):
+        return
+    if text is None:
+        # Respect the pinned Core validator: #868 makes the legacy tag opaque.
+        # A readable fallback is retained, never copied into `sql`.
+        if _ossie.has_readable_sql_fallback(owner):
+            return
+        dialects = ", ".join(dict.fromkeys(entry["dialect"] for entry in entries))
+        result.warn(
+            WarningCode.PORTABLE_EXPRESSION_MISSING,
+            path,
+            f"no {DATABRICKS} entry and no sql; "
+            f"the available dialects ({dialects or 'none'}) are not read by from-databricks",
+        )
         return
     try:
         tree = parse(text, DATABRICKS)
