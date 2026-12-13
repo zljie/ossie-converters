@@ -83,6 +83,10 @@ from metricflow_semantic_interfaces.type_enums import (
 )
 
 
+class UnsupportedSourceRelationError(ValueError):
+    """A query source needs an explicit physical binding before MSI export."""
+
+
 @dataclass(frozen=True)
 class _KeySets:
     primary: Set[str]
@@ -291,7 +295,7 @@ class OssieToMSIConverter:
         return (
             PydanticSemanticModel(
                 name=dataset.name,
-                node_relation=self._parse_source(dataset.source),
+                node_relation=self._parse_source(dataset.source, dataset.name),
                 description=dataset.description,
                 entities=entities,
                 dimensions=dimensions,
@@ -826,8 +830,19 @@ class OssieToMSIConverter:
         return reader
 
     @staticmethod
-    def _parse_source(source: str) -> PydanticNodeRelation:
-        """Parse `schema.table` or `db.schema.table` into a PydanticNodeRelation."""
+    def _parse_source(source: str, dataset_name: str = "<unknown>") -> PydanticNodeRelation:
+        """Parse a physical relation; never turn a SQL query into relation names."""
+        try:
+            parsed = sqlglot.parse(source)
+        except sqlglot.errors.ParseError:
+            # Preserve legacy physical-name handling. This check specifically
+            # rejects parseable SQL queries, not arbitrary vendor identifiers.
+            parsed = []
+        if any(isinstance(statement, exp.Query) for statement in parsed):
+            raise UnsupportedSourceRelationError(
+                f"UNSUPPORTED_SOURCE_RELATION: dataset {dataset_name!r} has a SQL query source; "
+                "materialize the query and bind its physical relation before MSI export"
+            )
         parts = source.split(".")
         if len(parts) >= 3:
             database, schema, alias = parts[0], parts[1], ".".join(parts[2:])

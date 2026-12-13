@@ -33,7 +33,7 @@ from ossie import OssieSemanticModel
 from ossie._loading import UniqueKeyLoader
 from ossie_dbt.converter_issues import ConverterIssue, ConverterIssueType
 from ossie_dbt.msi_to_ossie import MSIToOssieConverter
-from ossie_dbt.ossie_to_msi import OssieToMSIConverter
+from ossie_dbt.ossie_to_msi import OssieToMSIConverter, UnsupportedSourceRelationError
 
 from metricflow_semantics.model.dbt_manifest_parser import parse_manifest_from_dbt_generated_manifest
 
@@ -126,7 +126,11 @@ def _cmd_ossie_to_msi(args: argparse.Namespace) -> None:
         print(f"Error: {input_path}: not valid Ossie YAML: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
     document = OssieSemanticModel.model_validate(raw)
-    result = OssieToMSIConverter().convert(document)
+    try:
+        result = OssieToMSIConverter().convert(document)
+    except UnsupportedSourceRelationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     _print_issues(result.issues)
 
     # PydanticSemanticManifest subclasses pydantic.v1.BaseModel, whose JSON

@@ -109,6 +109,23 @@ class TestOssieToMSIBasicConversion:
         assert sm.node_relation.schema_name == "myschema"
         assert sm.node_relation.alias == "mytable"
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "SELECT line_id, supplier_code, status, planned_receipt_date, item_code, ordered_qty, "
+            "accepted_qty, status = 'confirmed' AND accepted_qty > 1.05 * ordered_qty AS needs_review "
+            "FROM procurement.order_lines",
+            "-- query source\nSELECT id FROM analytics.orders",
+            "WITH orders AS (SELECT id FROM analytics.orders) SELECT id FROM orders",
+            "(SELECT id FROM analytics.orders)",
+            "SELECT id FROM analytics.orders UNION ALL SELECT id FROM analytics.archived_orders",
+        ],
+    )
+    def test_query_source_requires_physical_binding(self, source: str) -> None:
+        doc = _ossie_doc(datasets=[_ossie_dataset("order_lines", source=source)])
+        with pytest.raises(ValueError, match="UNSUPPORTED_SOURCE_RELATION: dataset 'order_lines'"):
+            OssieToMSIConverter().convert(doc)
+
     def test_source_bare_name(self) -> None:
         doc = _ossie_doc(datasets=[_ossie_dataset("t", source="mytable")])
         sm = OssieToMSIConverter().convert(doc).output.semantic_models[0]

@@ -217,3 +217,7 @@ Generate new Syrupy snapshots:
 ```bash
 uv run pytest --snapshot-update
 ```
+
+### SQL query sources
+
+MetricFlow node relations identify physical tables or views. A parseable SQL query in an Ossie dataset's `source` cannot be represented as a node relation by this converter. Export now fails with `UNSUPPORTED_SOURCE_RELATION` instead of treating the query text (including dots in expressions and table names) as database/schema/alias parts. Materialize the original query and bind a physical relation explicitly before export; this converter does not execute or invent such a materialization.
