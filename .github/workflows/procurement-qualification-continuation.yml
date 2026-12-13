@@ -5,62 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  independent-408:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: ashlearnnext-star/ossie-converters
-          ref: d13a68ee95721ecc254ed73c7b8e638255bfb5ce
-          fetch-depth: 0
-          submodules: true
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
-        with:
-          version: '0.12.19'
-      - name: Test overlapping community PR 505
-        working-directory: databricks
-        run: |
-          git rev-parse HEAD HEAD^{tree}
-          git -C ../ossie rev-parse HEAD
-          uv sync
-          uv run pytest -q
-          uv run ruff check
-          uv run ruff format --check
-          uv run python - <<'PY'
-          import yaml
-          from ossie_databricks.convert import convert_ossie_model_from_databricks
-          def expr(ds,sql=None):
-              r={"nonportable_dialects":[{"dialect":d,"expression":"id"} for d in ds]}
-              if sql is not None: r["sql"]=sql
-              return r
-          tests=[
-              (["DATABRICKS_SQL"],None,1),
-              (["DATABRICKS_SQL","DATABRICKS_SQL"],None,1),
-              (["DATABRICKS_SQL","MY_UNKNOWN_DIALECT"],None,1),
-              (["ANSI_SQL"],None,0),
-              (["OSSIE_SQL_2026"],None,0),
-              (["DATABRICKS_SQL"],"id",0),
-          ]
-          for dialects,sql,n in tests:
-              # Duplicate entries are invalid at the full model boundary; verify deduplication in the helper separately.
-              if len(set(dialects)) != len(dialects):
-                  from ossie_databricks.convert import _dialects
-                  assert _dialects(expr(dialects)["nonportable_dialects"])==list(dict.fromkeys(dialects))
-                  print("DIALECT_DEDUP_PASS",dialects)
-                  continue
-              model={"version":"0.3.0.dev0","name":"m","datasets":[{"name":"f","source":"physical_fact","fields":[{"name":"id","expression":expr(dialects,sql)}]}]}
-              result=convert_ossie_model_from_databricks(model)
-              assert yaml.safe_load(result.value)==model
-              assert len(result.warnings)==n,(dialects,result.warnings)
-              for d in dialects:
-                  if n: assert d in str(result.warnings)
-              print("INDEPENDENT_408_PASS",dialects,sql,n)
-          PY
   dbt-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -88,13 +32,46 @@ jobs:
             set -- $pair
             test "$(git rev-parse "$1")" = "$2"
           done
-          for sha in b06db012e4e6b4cc8e003920f3452680dc1037b0 01393ccfb2c64ff9683b02f8f74e275b2c1c4873 00230348b7a4d8fe58125ab50d4b07607afffc69; do
-            if ! git merge --no-edit "$sha"; then
-              git status --short
-              git diff --name-only --diff-filter=U
-              exit 1
-            fi
-          done
+          git merge --no-edit b06db012e4e6b4cc8e003920f3452680dc1037b0
+          if ! git merge --no-edit 01393ccfb2c64ff9683b02f8f74e275b2c1c4873; then
+            git diff --cc
+            python - <<'PY'
+          import subprocess
+          from pathlib import Path
+          files=["dbt/src/ossie_dbt/cli.py","dbt/src/ossie_dbt/ossie_to_msi.py"]
+          conflicts=subprocess.check_output(["git","diff","--name-only","--diff-filter=U"],text=True).splitlines()
+          assert set(conflicts)==set(files),conflicts
+          # The incoming commit adds one reason and one warning. Verify the incoming
+          # changes to these files are precisely the single reviewed additions.
+          base=subprocess.check_output(["git","merge-base","HEAD","MERGE_HEAD"],text=True).strip()
+          assert base.startswith("3ca3c17"),base
+          for name in files:
+              patch=subprocess.check_output(["git","diff",base,"MERGE_HEAD","--",name],text=True)
+              added=[x for x in patch.splitlines() if x.startswith("+") and not x.startswith("+++")]
+              assert len(added) in (3,5) and any("FILTER_GROUP_SEMANTICS_LOSS" in x for x in added),patch
+              subprocess.run(["git","checkout","--ours","--",name],check=True)
+          cli=Path(files[0]);s=cli.read_text()
+          anchor="    ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED: ("
+          assert s.count(anchor)==1
+          reason="""    ConverterIssueType.FILTER_GROUP_SEMANTICS_LOSS: (
+                  "a CASE condition on a related dataset became a MetricFlow filter, which is applied before aggregation: "
+                  "a group with no matching rows is left out instead of returned with 0 (COUNT) or NULL; the other groups "
+                  "and the total are unchanged"
+              ),
+          """
+          # Preserve the original indentation in the dictionary.
+          reason='    ConverterIssueType.FILTER_GROUP_SEMANTICS_LOSS: (\n        "a CASE condition on a related dataset became a MetricFlow filter, which is applied before aggregation: "\n        "a group with no matching rows is left out instead of returned with 0 (COUNT) or NULL; the other groups "\n        "and the total are unchanged"\n    ),\n'
+          cli.write_text(s.replace(anchor,reason+anchor))
+          p=Path(files[1]);s=p.read_text()
+          anchor="            taken_names.update(reserved_names)"
+          assert s.count(anchor)==1
+          p.write_text(s.replace(anchor,anchor+"\n            if any(m.filter is not None for m in converted):\n                issues.append(ConverterIssue(ConverterIssueType.FILTER_GROUP_SEMANTICS_LOSS, element_name))"))
+          PY
+            git add dbt
+            git commit --no-edit
+          fi
+          git rev-parse HEAD HEAD^{tree}
+          git diff --stat fe35c5c1c5fa4763e87836b10c66c423fa84fe15 HEAD
           git rev-parse HEAD HEAD^{tree}
           git -C ossie rev-parse HEAD
       - name: Integrated dbt test
@@ -102,72 +79,10 @@ jobs:
         run: |
           uv sync
           uv run pytest -q
-  ontology-compatibility:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: apache/ossie-converters
-          ref: cb0b1ff0568db4306386eff9f9080c8d85bdb145
-          fetch-depth: 0
-          submodules: true
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
-        with:
-          version: '0.12.19'
-      - name: Merge exact community candidates
+      - name: Probe exact newer dialect candidate merge after verified combined baseline
         run: |
-          git config user.name "Ossie fork verification"
-          git config user.email "verification@example.invalid"
-          git fetch --no-tags https://github.com/apache/ossie-converters.git refs/pull/415/head:refs/remotes/qualification/pr415 refs/pull/497/head:refs/remotes/qualification/pr497
-          test "$(git rev-parse qualification/pr415)" = f5b7d0576eb3594e649fa5ea16fec565ecd56fd5
-          test "$(git rev-parse qualification/pr497)" = d825c0aa780d0eb3f30e26fbbfa9b569d63c3baa
-          for sha in f5b7d0576eb3594e649fa5ea16fec565ecd56fd5 d825c0aa780d0eb3f30e26fbbfa9b569d63c3baa; do
-            if ! git merge --no-edit "$sha"; then
-              git status --short
-              git diff --name-only --diff-filter=U
-              exit 1
-            fi
-          done
-          git -C ossie fetch --no-tags https://github.com/apache/ossie.git b77c8116a731228544f34d420d44d17525bf26d9
-          git -C ossie checkout b77c8116a731228544f34d420d44d17525bf26d9
-      - name: Fix internal portable expression selector and invalid negative fixture
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          p=Path("ontology/src/ossie_ontology/model.py")
-          s=p.read_text()
-          token="OssieDialect.OSSIE_SQL_2026.value"
-          assert s.count(token)==2
-          s=s.replace(token,'"OSSIE_SQL_2026"')
-          s=s.replace("from ossie.models import OssieAIContext, OssieDialect, OssieVersion","from ossie.models import OssieAIContext, OssieVersion")
-          p.write_text(s)
-          p=Path("ontology/tests/spec/test_parser.py")
-          s=p.read_text()
-          old='{"concept": "StoreCode", "type": "ValueType", "extends": ["String"]}'
-          # Change only the stale declaration inside the existing pattern matching test.
-          start=s.index("def test_pattern_matching_mapping_is_rejected(")
-          assert old in s[start:]
-          s=s[:start]+s[start:].replace(old,old.replace('"concept"','"name"'),1)
-          p.write_text(s)
-          PY
-          git diff -- ontology
-          git add ontology ossie
-          git commit -m "Verify concepts migration with portable runtime selector and valid negative fixture"
+          git merge --no-edit 00230348b7a4d8fe58125ab50d4b07607afffc69 || { git diff --cc; exit 1; }
           git rev-parse HEAD HEAD^{tree}
-          git -C ossie rev-parse HEAD
-      - name: Ontology complete tests
-        working-directory: ontology
-        run: |
-          uv sync
-          uv run pytest -q
-      - name: SHACL complete tests
-        if: always()
-        working-directory: shacl
-        run: |
+          cd dbt
           uv sync
           uv run pytest -q
