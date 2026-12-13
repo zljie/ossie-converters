@@ -1,0 +1,75 @@
+# Isolated fork verification only.
+name: Databricks 408 candidate verification
+on:
+  push:
+    branches: [ci/databricks-408-verification-20261213]
+permissions:
+  contents: read
+jobs:
+  pinned:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 340db7bacc12119070cfb8407c14da8c800d024d
+          submodules: true
+          persist-credentials: false
+      - name: Exact candidate and core identity
+        run: |
+          git rev-parse HEAD
+          git rev-parse HEAD^{tree}
+          git -C ossie rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "340db7bacc12119070cfb8407c14da8c800d024d"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.12.19"
+      - name: Official converter dependency sync
+        working-directory: databricks
+        run: uv sync
+      - name: Full unit tests
+        working-directory: databricks
+        run: uv run pytest
+      - name: Lint
+        working-directory: databricks
+        run: |
+          uv run ruff check
+          uv run ruff format --check
+      - name: Installed wheel smoke test
+        working-directory: databricks
+        run: |
+          uv build --out-dir "$RUNNER_TEMP/databricks-dist"
+          uv venv "$RUNNER_TEMP/databricks-wheel"
+          uv pip install --python "$RUNNER_TEMP/databricks-wheel/bin/python" "$RUNNER_TEMP"/databricks-dist/*.whl
+          cd "$RUNNER_TEMP"
+          env -u OSSIE_REPO databricks-wheel/bin/python -c "from ossie_databricks import wrap_metric_view_in_ossie_model; result = wrap_metric_view_in_ossie_model('main.sales.orders', {'version':'1.1','source':'samples.tpch.orders'}); assert 'main.sales.orders' in result.value"
+  migrated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 340db7bacc12119070cfb8407c14da8c800d024d
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: apache/ossie
+          ref: ba526df64bb16ef8e18f72e4f60b20366a0f7572
+          path: core-current
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.12.19"
+      - name: Directed warning tests on new Core
+        working-directory: databricks
+        run: |
+          git -C ../core-current rev-parse HEAD
+          uv sync
+          OSSIE_REPO="$GITHUB_WORKSPACE/core-current" OSSIE_EXPECT_LEGACY_PORTABLE_ENTRY=0 uv run pytest tests/test_convert.py -k 'reports_entries_it_cannot_read or does_not_warn_for_unused_unknown_entry or keeps_an_existing_portable_dialect_entry' -v
