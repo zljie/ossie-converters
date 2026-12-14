@@ -1,0 +1,87 @@
+name: Ontology Concepts Qualification
+
+on:
+  push:
+    branches: [ci/ontology-concepts-qualification-20261214]
+
+permissions:
+  contents: read
+
+jobs:
+  ontology-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout qualification driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: driver
+          persist-credentials: false
+      - name: Checkout exact ontology candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/ossie-converters
+          ref: 1d121cbd14c3b2df8a75e349971dbf0c014af736
+          path: candidate
+          submodules: true
+          persist-credentials: false
+      - name: Checkout unchanged procurement example
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/OSI
+          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
+          path: procurement-source
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.12.19"
+      - name: Record exact identities
+        shell: bash
+        run: |
+          mkdir -p evidence/tests
+          test "$(git -C candidate rev-parse HEAD)" = "1d121cbd14c3b2df8a75e349971dbf0c014af736"
+          test "$(git -C candidate rev-parse HEAD^{tree})" = "c6c8078b2b689d7ee1d803bd145f3f4f977a36f2"
+          test "$(git -C candidate/ossie rev-parse HEAD)" = "753db348f3f1c574433d031fc0b70d32e020066b"
+          test -z "$(git -C candidate status --porcelain)"
+          git -C candidate show -s --format=fuller > evidence/identity.txt
+          git -C candidate rev-parse HEAD HEAD^{tree} >> evidence/identity.txt
+          git -C candidate/ossie rev-parse HEAD >> evidence/identity.txt
+          git -C procurement-source rev-parse HEAD HEAD^{tree} >> evidence/identity.txt
+      - name: Test ten affected converter paths
+        shell: bash
+        run: |
+          failures=0
+          for package in ontology shacl linkml owl rdfs celonis nvidia orionbelt palantir relationalai; do
+            set +e
+            (cd "candidate/$package" && uv run --locked pytest -q -ra) > "evidence/tests/$package.log" 2>&1
+            rc=$?
+            set -e
+            cat "evidence/tests/$package.log"
+            printf '%s,%s\n' "$package" "$rc" >> evidence/test-exit-codes.csv
+            if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); fi
+          done
+          test "$failures" -eq 0
+      - name: Verify exact procurement round trips and official validation
+        if: always()
+        shell: bash
+        working-directory: candidate/owl
+        run: |
+          uv run --locked --with 'jsonschema==4.26.0' --with 'sqlglot==30.33.0' python \
+            "$GITHUB_WORKSPACE/driver/qualification/verify_t5_roundtrips.py" \
+            --repo "$GITHUB_WORKSPACE/candidate" \
+            --fixtures "$GITHUB_WORKSPACE/procurement-source/examples" \
+            --output-dir "$GITHUB_WORKSPACE/evidence/procurement" \
+            | tee "$GITHUB_WORKSPACE/evidence/procurement.log"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ontology-concepts-qualification
+          path: evidence/
+          if-no-files-found: error
