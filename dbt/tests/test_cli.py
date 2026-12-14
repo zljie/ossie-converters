@@ -21,6 +21,8 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
+from pydantic import ValidationError
 
 from ossie_dbt import cli
 from tests.helpers import _ossie_dataset, _ossie_doc, _ossie_field, _ossie_metric
@@ -154,3 +156,18 @@ def test_ossie_to_msi_exports_dataset_metric_and_reports_a_taken_name(
         "[WARNING] DUPLICATE_METRIC_NAME_DROPPED: orders.total was dropped during conversion"
         in capsys.readouterr().err
     )
+
+
+
+def test_export_rejects_python_relationship_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = Path(__file__).resolve().parents[2] / "ossie/examples/renamed_fields.yaml"
+    document = yaml.safe_load(source.read_text(encoding="utf-8"))
+    relationship = document["relationships"][0]
+    relationship["from_dataset"] = relationship.pop("from")
+    model = tmp_path / "model.yaml"
+    model.write_text(yaml.safe_dump(document), encoding="utf-8")
+    output = tmp_path / "out.json"
+
+    with pytest.raises(ValidationError, match=r"relationships\.0\.from"):
+        _run_cli(["ossie-to-msi", "-i", str(model), "-o", str(output)], monkeypatch)
+    assert not output.exists()
