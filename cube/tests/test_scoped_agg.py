@@ -133,3 +133,32 @@ def test_editing_native_agg_does_not_restore_old_parked_expression():
     assert current != {"sql": "AGG(order_lines.accepted_units)"}
     assert "2" in str(current)
     assert any("changed" in str(i).lower() for i in issues)
+
+
+@pytest.mark.parametrize("direction", ["ManyToOne", "OneToMany"])
+def test_agg_view_is_rooted_on_fact_rows_for_equivalent_relationship_directions(direction):
+    document = procurement("AGG(order_lines.accepted_units)")
+    suppliers = {
+        "name": "suppliers", "source": "procurement.suppliers", "primary_key": ["code"],
+        "fields": [{"name": "code", "expression": {"sql": "code"}, "datatype": "String"}],
+    }
+    document["datasets"].append(suppliers)
+    document["datasets"][0]["fields"].append({
+        "name": "supplier_code", "expression": {"sql": "supplier_code"}, "datatype": "String",
+    })
+    rel = {"name": "supplier", "from": "order_lines", "to": "suppliers",
+           "from_columns": ["supplier_code"], "to_columns": ["code"], "cardinality": "ManyToOne"}
+    if direction == "OneToMany":
+        rel["from"], rel["to"] = rel["to"], rel["from"]
+        rel["from_columns"], rel["to_columns"] = rel["to_columns"], rel["from_columns"]
+        rel["cardinality"] = direction
+    document["relationships"] = [rel]
+    files, _ = convert_ossie_to_cube(yaml.safe_dump(document, sort_keys=False))
+    cube = yaml.safe_load(files["model/cubes/order_lines.yml"])["cubes"][0]
+    assert cube["joins"] == [{"name": "suppliers", "sql": "{CUBE}.supplier_code = {suppliers}.code",
+                              "relationship": "many_to_one"}]
+    view = yaml.safe_load(files["model/views/procurement.yml"])["views"][0]
+    assert [c["join_path"] for c in view["cubes"]] == ["order_lines", "order_lines.suppliers"]
+    returned, _ = convert_cube_to_ossie(files)
+    again, _ = convert_ossie_to_cube(returned)
+    assert yaml.safe_load(again["model/views/procurement.yml"]) == yaml.safe_load(files["model/views/procurement.yml"])

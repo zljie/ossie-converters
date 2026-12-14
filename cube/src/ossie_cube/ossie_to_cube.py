@@ -189,6 +189,8 @@ def _convert_model(model, dialect, base_cube, issues):
             raise ConversionError(f"{scope} references an unknown dataset")
 
     model_stash = read_stash(model)
+    relationships = _agg_grain_relationships(
+        model, relationships, datasets, base_cube, dialect)
 
     # What every later stage needs to know about each cube, worked out once. Resolving
     # any of it per stage would let the stages disagree -- about which names collide,
@@ -1142,6 +1144,51 @@ def _dimension_type(field, stash, scope, issues):
 
 
 # --- joins ----------------------------------------------------------------------
+
+def _agg_grain_relationships(model, relationships, datasets, base_cube, dialect):
+    """Keep a single-grain AGG view rooted on the rows its measures aggregate.
+
+    A portable OneToMany declaration can express the same FK as its reversed
+    ManyToOne form. A native Cube view rooted on the one side, however, loses
+    unmatched many-side rows. Canonicalize those direct edges for a hand-authored
+    model whose model metrics all compose AGG references on one dataset. Native
+    Cube views, joins, multi-grain models and an explicit different root keep
+    their declared layout.
+    """
+    if "views" in read_stash(model) or any(read_stash(rel) for rel in relationships):
+        return relationships
+    declarations = {
+        (normalize_identifier(ds_name), normalize_identifier(metric["name"])):
+        (ds_name, metric["name"])
+        for ds_name, metric, _ in _dataset_metrics(datasets)
+    }
+    anchors = set()
+    for metric in model.get("metrics") or []:
+        expression, used = pick_expression(metric.get("expression"), dialect)
+        if expression is None or used != DIALECT_OSSIE_SQL:
+            return relationships
+        try:
+            bound = _bind_same_dataset_agg(expression, declarations)
+        except ConversionError:
+            return relationships  # The measure builder reports the invalid expression.
+        if bound is None:
+            return relationships
+        anchors.add(bound[0])
+    if len(anchors) != 1:
+        return relationships
+    anchor = next(iter(anchors))
+    if base_cube is not None and base_cube != anchor:
+        return relationships
+    normalized = []
+    for rel in relationships:
+        if rel.get("cardinality") == "OneToMany" and rel["to"] == anchor:
+            rel = dict(rel)
+            rel["from"], rel["to"] = rel["to"], rel["from"]
+            rel["from_columns"], rel["to_columns"] = rel["to_columns"], rel["from_columns"]
+            rel["cardinality"] = "ManyToOne"
+        normalized.append(rel)
+    return normalized
+
 
 def _member_entries(collection):
     """A member collection as a list of entries, from either Cube spelling.

@@ -322,6 +322,14 @@ This prevents a native correction to a business ratio from being overwritten by
 the earlier aggregate expression. Unedited composites retain their original
 dataset references and expression on import.
 
+When every model-level metric composes `AGG` references on one dataset, generated
+views preserve that dataset's row population. Adjacent portable `OneToMany`
+relationships into that dataset normalize to the equivalent reversed `ManyToOne`
+join. The fact cube therefore remains the left side, including rows whose foreign
+key is null or does not match a dimension. This normalization applies to
+hand-authored models; imported native views and joins, models with multiple metric
+grains, and an explicit different `--base-cube` retain their existing layout.
+
 **Braces are escaped in free text.** Cube compiles *every* string in a YAML model as
 a Python f-string (`f"<sql>"` in `YamlCompiler`; only the handful of boolean-ish keys
 in the compiler's `nonStringFields` are exempt), so an unescaped `{` in a description,
