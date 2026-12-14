@@ -56,6 +56,8 @@ class WideTableCase(NamedTuple):
     # The header and the rows of the expected result; a NULL is None.
     columns: list[str]
     rows: list[tuple[str | None, ...]]
+    command: str
+    json_names: list[str]
 
 
 WIDE_TABLE = ossie_root() / "compliance" / "wide_table"
@@ -65,15 +67,41 @@ WIDE_TABLE_CASES = sorted(WIDE_TABLE.glob("*.ost"))
 def wide_table_case(path: Path) -> WideTableCase:
     text = path.read_text(encoding="utf-8")
     model_path = re.search(r'modelFile\("[^"]*", "([^"]+)"\);', text).group(1)
-    query, expected = re.search(
-        r'executeLower\("[^"]*", (\{.*?\})\);\n(.*?)\n\n', text, re.DOTALL
-    ).groups()
+    match = re.search(
+        r'^(executeLower|executeJson)\("[^"]*", (\{.*?\})\);\n(.*?)\n\n',
+        text,
+        re.DOTALL | re.MULTILINE,
+    )
+    if match is None:
+        raise ValueError(f"{path}: no supported OST query/result block")
+    command, query, expected = match.groups()
     error = re.match(r"> error: (E_[A-Z_]+):", expected)
     table = [
         [cell.strip() or None for cell in line.strip("|").split("|")]
         for line in expected.splitlines()
         if line.startswith("|") and not line.startswith(("|_}", "|}"))
     ]
+    json_names = []
+    if error:
+        columns, rows = [], []
+    elif command == "executeJson":
+        result = re.fullmatch(r"> \{_\|\n(.*?)\n\|_\} : string", expected, re.DOTALL)
+        if result is None:
+            raise ValueError(f"{path}: missing JSON result block")
+        payload = json.loads(result.group(1))
+        json_names = [column["name"] for column in payload["columns"]]
+        columns = [column["sql_name"] for column in payload["columns"]]
+        if len(set(json_names)) != len(json_names):
+            raise ValueError(f"{path}: duplicate JSON result names")
+        rows = []
+        for row in payload["rows"]:
+            if set(row) != set(json_names):
+                raise ValueError(f"{path}: JSON row does not match result columns")
+            rows.append(tuple(_result_cell(row[name]) for name in json_names))
+    else:
+        if not table:
+            raise ValueError(f"{path}: missing SQL result table")
+        columns, rows = table[0], [tuple(row) for row in table[1:]]
     comment = re.search(r"# -{70,}\n((?:#.*\n)+?)# -{70,}\n", text).group(1)
     return WideTableCase(
         name=path.stem,
@@ -83,9 +111,22 @@ def wide_table_case(path: Path) -> WideTableCase:
         model=yaml.safe_load((path.parent / model_path).read_text(encoding="utf-8")),
         query=json.loads(query),
         error=error and error.group(1),
-        columns=[] if error else table[0],
-        rows=[] if error else [tuple(row) for row in table[1:]],
+        columns=columns,
+        rows=rows,
+        command=command,
+        json_names=json_names,
     )
+
+
+def _result_cell(value: Any) -> str | None:
+    """Adapt a JSON scalar to the existing SQL-table comparison format."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    raise ValueError(f"Unsupported non-scalar result cell: {value!r}")
 
 
 def assert_golden(name: str, value: Any) -> None:

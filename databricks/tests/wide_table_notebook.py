@@ -76,8 +76,10 @@ Both runs have the same final query and the same expected rows. The suite compar
 multisets, and compares numbers by value: an approximate number is rounded to 2 decimal places
 (`compliance/query/README.md`, "Comparing results").
 
-The cases of the suite that raise an error have no SQL to run: the compiler raises the error.
-`databricks/tests/test_query.py` checks them.
+For successful JSON-binding cases, the notebook compares the corresponding SQL column names
+and values in declared column order; it does not implement or validate JSON serialization.
+Cases that raise a compiler error, or only a JSON-binding error, are checked separately by
+`databricks/tests/test_query.py`.
 """
 
 _SETUP = """\

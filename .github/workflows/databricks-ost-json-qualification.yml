@@ -1,0 +1,80 @@
+# Isolated fork verification; no upstream or production writes.
+name: Databricks OST JSON collection qualification
+on:
+  push:
+    branches: [ci/databricks-ost-json-collection-20261214]
+permissions:
+  contents: read
+jobs:
+  pinned:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.12.19"
+      - name: Identity and pinned full suite
+        working-directory: databricks
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          git -C ../ossie rev-parse HEAD
+          uv sync
+          uv run pytest -q
+  current:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: apache/ossie
+          ref: f2d15de67db6489774cb8b969112989fffdaec37
+          path: core-current
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.12.19"
+      - name: Exact baseline and actual negative control
+        working-directory: databricks
+        env:
+          OSSIE_REPO: ${{ github.workspace }}/core-current
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          git -C ../core-current rev-parse HEAD
+          uv sync
+          cp tests/conftest.py "$RUNNER_TEMP/patched-conftest.py"
+          trap 'cp "$RUNNER_TEMP/patched-conftest.py" tests/conftest.py' EXIT
+          git show 040cf6bb9d8e865ca10ad53e876591074cc15545:databricks/tests/conftest.py > tests/conftest.py
+          set +e
+          uv run pytest --collect-only -q tests/test_wide_table_notebook.py > "$RUNNER_TEMP/baseline.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/baseline.log"
+          test "$status" -ne 0
+          grep -q "AttributeError: 'NoneType' object has no attribute 'groups'" "$RUNNER_TEMP/baseline.log"
+      - name: Parse every actual fixture and check JSON cases
+        working-directory: databricks
+        env:
+          OSSIE_REPO: ${{ github.workspace }}/core-current
+        run: |
+          uv run pytest -q tests/test_ost_case_collection.py
+          uv run pytest -q tests/test_query.py -k 'a27_json or a28_json or e29_json or e30_json or e31_json'
+      - name: Full current suite (do not regenerate golden snapshots)
+        if: always()
+        working-directory: databricks
+        env:
+          OSSIE_REPO: ${{ github.workspace }}/core-current
+        run: uv run pytest -q

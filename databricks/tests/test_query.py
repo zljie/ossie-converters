@@ -65,9 +65,13 @@ def _case(path: Path) -> tuple[dict[str, Any], dict[str, Any], str | None]:
 
 @pytest.mark.parametrize("path", CASES, ids=lambda path: path.stem)
 def test_case(path):
-    model, query, code = _case(path)
+    case = wide_table_case(path)
+    model, query, code = case.model, case.query, case.error
     models = (model, databricks_only(model, model_metrics=False))
-    if code:
+    # The SQL compiler has no JSON result binding. JSON-only name collisions
+    # are valid SQL queries, while Section 8 errors still belong to the compiler.
+    binding_only_error = case.command == "executeJson" and code == "E_NAME_COLLISION"
+    if code and not binding_only_error:
         for each in models:
             with pytest.raises(QueryError) as error:
                 compile_ossie_wide_table_query(each, query)
@@ -75,6 +79,17 @@ def test_case(path):
         return
     portable, databricks = (compile_ossie_wide_table_query(m, query) for m in models)
     assert databricks.value == portable.value
+    if case.command == "executeJson":
+        assert not portable.warnings
+        final = sqlglot.parse_one(portable.value[-1], read="databricks")
+        projections = final.selects
+        expected_count = len(query.get("dimensions", [])) + len(query.get("metrics", []))
+        assert len(projections) == expected_count
+        if not binding_only_error:
+            assert [p.alias_or_name.lower() for p in projections] == [
+                name.lower() for name in case.columns
+            ]
+        return
     golden = {"statements": portable.value, "warnings": warnings_of(portable)}
     assert_golden(f"query/{path.stem}", golden)
 
