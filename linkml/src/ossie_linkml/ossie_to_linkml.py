@@ -32,6 +32,7 @@ import ohi_linkml
 from ossie.models import OssieOntologyModel
 from ossie_ontology.converter.ossie_to_spec.converter import OssieToSpecConverter
 from ossie_ontology.model import OssieOntology
+from ossie_ontology.vendor.linkml import to_linkml_json
 
 
 class OssieToLinkmlConverter:
@@ -81,7 +82,7 @@ class OssieToLinkmlConverter:
         # Called straight from both public methods, so stacklevel=3 always points
         # the warnings at the caller's code rather than at this module.
         result = ohi_linkml.from_ossie(
-            spec.to_ossie_yaml(),
+            to_linkml_json(spec.to_ossie_json()),
             schema_id=schema_id,
             format=output_format,
         )

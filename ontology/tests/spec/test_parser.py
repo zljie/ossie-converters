@@ -621,6 +621,35 @@ def test_a_referent_key_must_match_the_column_datatype(tmp_path: Path):
         OssieParser().parse(path)
 
 
+@pytest.mark.parametrize("expression", ["T.id", "id", "Quantity(T.id)"])
+def test_integer_values_can_populate_a_decimal_concept_without_retyping_the_field(tmp_path: Path, expression: str):
+    path = _write_mapped_spec(
+        tmp_path,
+        [{"name": "Quantity", "type": "ValueType", "extends": ["Decimal"]}, _keyed_entity("Store", "Quantity")],
+        [_key("Store", {"expression": expression})], datatype="Integer",
+    )
+    model = OssieParser().parse(path)
+    assert _field(model).datatype is DataType.INTEGER
+    exported = OssieToSpecConverter.convert(model)
+    assert exported.ontology_mappings[0].semantic_model.datasets[0].fields[0].datatype.value == "Integer"
+    path.write_text(exported.to_ossie_yaml())
+    assert _field(OssieParser().parse(path)).datatype is DataType.INTEGER
+
+
+@pytest.mark.parametrize("source, target", [
+    ("Decimal", "Integer"), ("Integer", "Float"), ("Float", "Decimal"),
+    ("String", "Decimal"), ("Boolean", "Decimal"),
+])
+def test_mapping_does_not_implicitly_narrow_or_approximate_values(tmp_path: Path, source: str, target: str):
+    path = _write_mapped_spec(
+        tmp_path,
+        [{"name": "Quantity", "type": "ValueType", "extends": [target]}, _keyed_entity("Store", "Quantity")],
+        [_key("Store")], datatype=source,
+    )
+    with pytest.raises(ValueError, match="cannot hold"):
+        OssieParser().parse(path)
+
+
 def _store_fact(arity: int) -> dict:
     """A unary or ternary relationship of Store, which cannot identify anything."""
     if arity == 1:
@@ -1049,8 +1078,8 @@ def test_nested_referent_mapping_relationship_name(
     document = yaml.safe_load(source.read_text())
 
     order = next(
-        c for c in document["ontology"]
-        if c["concept"] == "Order"
+        c for c in document["concepts"]
+        if c["name"] == "Order"
     )
 
     order_key = next(
@@ -1064,10 +1093,10 @@ def test_nested_referent_mapping_relationship_name(
         for v in base_key.get("verbalizes", [])
     ]
 
-    document["ontology"].insert(
+    document["concepts"].insert(
         0,
         {
-            "concept": "BaseOrder",
+            "name": "BaseOrder",
             "type": order["type"],
             "relationships": [base_key],
         },
@@ -1217,8 +1246,8 @@ def test_identify_by_relationship_roundtrip(
     document = yaml.safe_load(exported)
     exported_customer = next(
         concept
-        for concept in document["ontology"]
-        if concept["concept"] == "Customer"
+        for concept in document["concepts"]
+        if concept["name"] == "Customer"
     )
 
     assert exported_customer["identify_by"] == [exported_name]

@@ -32,34 +32,19 @@
       "$ref": "#/$defs/SemanticModel/properties/nonportable_extensions"
     }
   },
-  "required": [
-    "version",
-    "name",
-    "datasets"
-  ],
+  "required": ["version", "name", "datasets"],
   "additionalProperties": false,
   "$defs": {
     "Dialect": {
       "type": "string",
       "minLength": 1,
-      "examples": [
-        "OSSIE_SQL_2026",
-        "ANSI_SQL",
-        "DB_DIALECT",
-        "BI_EXPRESSION",
-        "SEMANTIC_MODEL_EXPRESSION",
-        "PROGRAMMING_LANGUAGE"
-      ],
-      "description": "Expression language a metric or field expression is declared in. Any non-empty string is accepted. OSSIE_SQL_2026 is the only dialect this specification defines; others are opaque to Ossie. See extensions/dialects.md."
+      "examples": ["ANSI_SQL", "DB_DIALECT", "BI_EXPRESSION", "SEMANTIC_MODEL_EXPRESSION", "PROGRAMMING_LANGUAGE"],
+      "description": "Expression language of a nonportable_dialects entry. Any non-empty string is accepted, and every value is opaque to Ossie. The portable OSSIE_SQL_2026 form is written in the top-level sql, not as a dialect. See extensions/nonportable_dialects.md."
     },
     "Vendor": {
       "type": "string",
       "minLength": 1,
-      "examples": [
-        "BI_TOOL",
-        "DB_VENDOR",
-        "SEMANTIC_LAYER"
-      ],
+      "examples": ["BI_TOOL", "DB_VENDOR", "SEMANTIC_LAYER"],
       "description": "Vendor name for non-portable extensions. Any non-empty string is accepted. See extensions/vendors.md."
     },
     "AIContext": {
@@ -106,10 +91,7 @@
           "description": "Vendor-specific data as a structured object. The core schema does not reference the structure under data: no reserved key and no common sub-key. Keys are entirely vendor-defined. Values must be JSON-representable. Ossie carries the object but does not interpret it. See core-spec/spec.md#non-portable-extensions."
         }
       },
-      "required": [
-        "vendor_name",
-        "data"
-      ],
+      "required": ["vendor_name", "data"],
       "additionalProperties": false
     },
     "DialectExpression": {
@@ -125,10 +107,7 @@
           "description": "SQL or dialect-specific expression"
         }
       },
-      "required": [
-        "dialect",
-        "expression"
-      ],
+      "required": ["dialect", "expression"],
       "additionalProperties": false
     },
     "Expression": {
@@ -138,7 +117,7 @@
         "sql": {
           "type": "string",
           "minLength": 1,
-          "description": "Primary, portable expression written in OSSIE_SQL_2026. When both this field and an OSSIE_SQL_2026 entry in `nonportable_dialects` are present, this field is authoritative."
+          "description": "Primary, portable expression written in OSSIE_SQL_2026. It is the only portable form: entries in `nonportable_dialects` are opaque."
         },
         "nonportable_dialects": {
           "type": "array",
@@ -149,16 +128,8 @@
         }
       },
       "anyOf": [
-        {
-          "required": [
-            "sql"
-          ]
-        },
-        {
-          "required": [
-            "nonportable_dialects"
-          ]
-        }
+        { "required": ["sql"] },
+        { "required": ["nonportable_dialects"] }
       ],
       "additionalProperties": false
     },
@@ -180,39 +151,17 @@
     },
     "DesiredDirection": {
       "type": "string",
-      "enum": [
-        "higher_is_better",
-        "lower_is_better",
-        "neutral"
-      ],
+      "enum": ["higher_is_better", "lower_is_better", "neutral"],
       "description": "Whether a higher value of the metric is better"
     },
     "DefaultAggregation": {
       "type": "string",
-      "enum": [
-        "sum",
-        "avg",
-        "min",
-        "max",
-        "count",
-        "count_distinct",
-        "median",
-        "stddev",
-        "variance",
-        "none"
-      ],
+      "enum": ["sum", "avg", "min", "max", "count", "count_distinct", "median", "stddev", "variance", "none"],
       "description": "Aggregation a consumer should suggest for the field. `stddev` and `variance` are sample statistics. `none`: do not aggregate implicitly. Omitted: no preference."
     },
     "DefaultTimeGranularity": {
       "type": "string",
-      "enum": [
-        "day",
-        "week",
-        "month",
-        "quarter",
-        "year",
-        "auto"
-      ],
+      "enum": ["day", "week", "month", "quarter", "year", "auto"],
       "description": "Time bucket to suggest for a time dimension. `auto`: the consumer chooses from the query's time range. Omitted: no preference."
     },
     "FieldExtendedMetadata": {
@@ -314,10 +263,56 @@
           }
         }
       },
-      "required": [
-        "name",
-        "expression"
-      ],
+      "required": ["name", "expression"],
+      "additionalProperties": false
+    },
+    "Source": {
+      "description": "A reference to a table or view, or a query. A string has a consumer-specific meaning. An object is identified by `kind`.",
+      "type": ["string", "object"],
+      "if": {
+        "type": "string"
+      },
+      "then": {
+        "minLength": 1
+      },
+      "else": {
+        "required": ["kind"],
+        "properties": {
+          "kind": {
+            "enum": ["table"],
+            "description": "What the source is. Later versions may add kinds."
+          }
+        },
+        "if": {
+          "properties": {
+            "kind": {
+              "const": "table"
+            }
+          }
+        },
+        "then": {
+          "$ref": "#/$defs/TableSource"
+        }
+      }
+    },
+    "TableSource": {
+      "type": "object",
+      "description": "A table or view",
+      "properties": {
+        "kind": {
+          "const": "table"
+        },
+        "identifier": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "description": "Name parts, outermost first; the last part names the table or view. Each part is one name as stored."
+        }
+      },
+      "required": ["kind", "identifier"],
       "additionalProperties": false
     },
     "Dataset": {
@@ -330,9 +325,7 @@
           "description": "Unique identifier for the dataset"
         },
         "source": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Reference to underlying physical table/view (database.schema.table) or query"
+          "$ref": "#/$defs/Source"
         },
         "primary_key": {
           "type": "array",
@@ -384,10 +377,7 @@
           }
         }
       },
-      "required": [
-        "name",
-        "source"
-      ],
+      "required": ["name", "source"],
       "additionalProperties": false
     },
     "Cardinality": {
@@ -447,13 +437,7 @@
           }
         }
       },
-      "required": [
-        "name",
-        "from",
-        "to",
-        "from_columns",
-        "to_columns"
-      ],
+      "required": ["name", "from", "to", "from_columns", "to_columns"],
       "additionalProperties": false
     },
     "Metric": {
@@ -492,10 +476,7 @@
           }
         }
       },
-      "required": [
-        "name",
-        "expression"
-      ],
+      "required": ["name", "expression"],
       "additionalProperties": false
     },
     "SemanticModel": {
@@ -543,10 +524,7 @@
           }
         }
       },
-      "required": [
-        "name",
-        "datasets"
-      ],
+      "required": ["name", "datasets"],
       "additionalProperties": false
     }
   }

@@ -18,6 +18,10 @@
 -->
 # Ossie OWL Converters
 
+The public Ossie document uses `concepts` / `name`. A
+[shared native boundary](../ontology/README.md#native-linkml-compatibility)
+adapts the released native library's legacy declaration keys in both directions.
+
 Converts between [OWL 2](https://www.w3.org/TR/owl2-overview/) ontologies and Apache Ossie ontologies.
 
 | Module         | Direction |
@@ -95,6 +99,11 @@ print(OssieToOwlConverter.convert(ontology, schema_id="https://example.org/my-on
 `OwlToOssieConverter` reads Turtle or N-Triples, from a string (`convert`) or a file (`convert_file`). `name` names the ontology; by default it is the ontology's `rdfs:label` if that is a usable name, else the prefix of most of its terms. `metadata_language` picks the language of labels and comments in ontologies that contain multilingual strings; where there is no text in that language, text in another language or without a language tag is used instead. `convert_to_spec` stops at the Ossie document, and `to_model` builds the runtime model from it later.
 
 A round trip, Ossie → OWL → Ossie, does not give back the same document. Relationship names are rebuilt from the property IRIs, so `name` on `Person` comes back as `person_name`. Value types come back as the built-in they are built on, and a single `OneToOne` relationship in `identify_by` comes back as a required `ManyToOne` one, no longer a key.
+
+Export checks that native round trip and emits separate `UserWarning` messages
+for lost concept or relationship declarations, changed relationship names, role
+concept references, and multiplicities. These supplement the native import
+warnings for mappings and derivations; they do not restore unsupported contents.
 
 ## Scripts
 

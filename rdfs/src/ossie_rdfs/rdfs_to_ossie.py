@@ -36,6 +36,7 @@ import ohi_linkml
 from ossie.models import OssieOntologyModel
 from ossie_ontology.converter.spec_to_ossie.converter import SpecToOssieConverter
 from ossie_ontology.model import FormulaFactory, MappingFormulaFactory, OssieOntology
+from ossie_ontology.vendor.linkml import from_linkml_json
 
 
 class RdfsToOssieConverter:
@@ -132,8 +133,8 @@ class RdfsToOssieConverter:
                 warnings.warn(warning, UserWarning, stacklevel=3)
             # "schema" keeps what the vocabulary defines, and leaves out the
             # LinkML built-in types it imports (Int8, Float16, ...).
-            return OssieOntologyModel.from_ossie_yaml(schema.ossie(
+            return from_linkml_json(schema.ossie(
                 pruning_mode="schema",
-                format="yaml",
+                format="json",
                 metadata_language=metadata_language,
             ))

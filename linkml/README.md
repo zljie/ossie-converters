@@ -21,6 +21,10 @@
 
 Converts between [LinkML](https://linkml.io/) schemas and Apache Ossie ontologies.
 
+The public Ossie document uses `concepts` / `name`. A
+[shared native boundary](../ontology/README.md#native-linkml-compatibility)
+adapts the released native library's legacy declaration keys in both directions.
+
 | Module            | Direction |
 |-------------------|-----------|
 | `linkml_to_ossie` | LinkML schema → Ossie model |

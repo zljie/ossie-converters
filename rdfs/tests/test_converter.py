@@ -44,15 +44,16 @@ PEOPLE = Namespace("https://example.org/people/")
 XSD_DECIMAL = URIRef("http://www.w3.org/2001/XMLSchema#decimal")
 XSD_STRING = URIRef("http://www.w3.org/2001/XMLSchema#string")
 
-# A small ontology with a subtype, which drops nothing on the way to RDFS.
+# A small ontology with a subtype. RDFS folds Name into String and cannot
+# preserve the original relationship names or multiplicities on re-import.
 PEOPLE_OSSIE = """\
 version: 0.3.0.dev0
 name: People
-ontology:
-- concept: Name
+concepts:
+- name: Name
   type: ValueType
   extends: [String]
-- concept: Person
+- name: Person
   type: EntityType
   identify_by: [name]
   relationships:
@@ -63,10 +64,22 @@ ontology:
   - name: knows
     roles: [{concept: Person}]
     verbalizes: ['{Person} knows {Person}']
-- concept: Employee
+- name: Employee
   type: EntityType
   extends: [Person]
 """
+
+
+def test_native_roundtrip_declaration_losses_are_reported():
+    spec = OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE)
+    with pytest.warns(UserWarning) as caught:
+        OssieToRdfsConverter.convert_spec(spec, schema_id="https://example.org/people")
+    messages = [str(warning.message) for warning in caught]
+    assert any("Concept declarations not preserved" in message and "Name (ValueType)" in message for message in messages)
+    assert any("Relationship names changed" in message and "Person.name -> Person.person_name" in message for message in messages)
+    assert any("Role concept references changed" in message and "['Name']" in message and "['String']" in message for message in messages)
+    assert any("Relationship multiplicities changed" in message for message in messages)
+    assert all(warning.filename == __file__ for warning in caught)
 
 # A small RDFS vocabulary: classes with a subclass, and properties with a
 # datatype, a class, rdfs:Literal and no domain at all as their range.
@@ -103,19 +116,25 @@ lib:related a rdf:Property .
 
 def _no_warnings(convert, *args, **kwargs):
     """Call *convert*, failing on any warning: only use it for input that
-    crosses over in full, such as People and the library vocabulary."""
+    crosses over in full, such as importing the library vocabulary."""
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         return convert(*args, **kwargs)
 
 
+def _people_rdfs_text(**options) -> str:
+    with pytest.warns(UserWarning) as caught:
+        text = OssieToRdfsConverter.convert_spec(
+            OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
+            schema_id="https://example.org/people",
+            **options,
+        )
+    assert all(str(warning.message).startswith("RDFS round trip:") for warning in caught)
+    return text
+
+
 def _people_rdfs(**options) -> Graph:
-    text = _no_warnings(
-        OssieToRdfsConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-        **options,
-    )
+    text = _people_rdfs_text(**options)
     return Graph().parse(data=text, format=options.get("output_format", "turtle"))
 
 
@@ -142,7 +161,7 @@ def library_spec() -> OssieOntologyModel:
 
 def test_every_entity_type_becomes_a_class(flights_model: OssieOntology, flights_rdfs: Graph):
     entity_types = {
-        c.concept for c in OssieToSpecConverter.convert(flights_model).ontology
+        c.name for c in OssieToSpecConverter.convert(flights_model).concepts
         if c.type == "EntityType"
     }
     classes = set(flights_rdfs.subjects(RDF.type, RDFS.Class))
@@ -186,12 +205,7 @@ def test_what_rdfs_cannot_hold_is_warned_about(flights_model: OssieOntology):
 
 
 def test_n_triples():
-    text = _no_warnings(
-        OssieToRdfsConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-        output_format="nt",
-    )
+    text = _people_rdfs_text(output_format="nt")
     assert "PREFIX" not in text
     assert Graph().parse(data=text, format="nt").isomorphic(_people_rdfs())
 
@@ -224,7 +238,7 @@ def test_convert_and_convert_spec_agree(flights_model: OssieOntology):
 
 
 def _concept(spec: OssieOntologyModel, name: str):
-    return next(c for c in spec.ontology if c.concept == name)
+    return next(c for c in spec.concepts if c.name == name)
 
 
 def _relationships(spec: OssieOntologyModel, concept: str) -> dict:
@@ -232,8 +246,8 @@ def _relationships(spec: OssieOntologyModel, concept: str) -> dict:
 
 
 def test_classes_become_entity_types(library_spec: OssieOntologyModel):
-    assert {c.concept for c in library_spec.ontology} == {"Agent", "Person", "Book"}
-    assert all(c.type == "EntityType" for c in library_spec.ontology)
+    assert {c.name for c in library_spec.concepts} == {"Agent", "Person", "Book"}
+    assert all(c.type == "EntityType" for c in library_spec.concepts)
     assert _concept(library_spec, "Person").extends == ["Agent"]
     assert _concept(library_spec, "Agent").description == "Someone who can write a book."
     assert _concept(library_spec, "Book").iri == "lib:Book"
@@ -261,7 +275,7 @@ def test_properties_become_relationships_of_their_domain(library_spec: OssieOnto
 def test_property_without_a_domain_is_dropped(library_spec: OssieOntologyModel):
     # An Ossie relationship belongs to a concept, so `lib:related` has nowhere
     # to go.
-    names = {r.name for c in library_spec.ontology for r in c.relationships or ()}
+    names = {r.name for c in library_spec.concepts for r in c.relationships or ()}
     assert "related" not in names
 
 
@@ -310,7 +324,7 @@ def test_labels_in_another_language_are_kept():
 def test_n_triples_input(library_spec: OssieOntologyModel):
     n_triples = Graph().parse(data=LIBRARY_RDFS, format="turtle").serialize(format="nt")
     from_nt = _no_warnings(RdfsToOssieConverter().convert_to_spec, n_triples)
-    assert {c.concept for c in from_nt.ontology} == {c.concept for c in library_spec.ontology}
+    assert {c.name for c in from_nt.concepts} == {c.name for c in library_spec.concepts}
 
 
 def test_ontology_name():
@@ -324,13 +338,9 @@ def test_ontology_name():
 
 
 def test_round_trip_keeps_classes_subtypes_and_properties():
-    rdfs = _no_warnings(
-        OssieToRdfsConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-    )
+    rdfs = _people_rdfs_text()
     back = _no_warnings(RdfsToOssieConverter().convert_to_spec, rdfs)
-    assert {c.concept for c in back.ontology} == {"Person", "Employee"}
+    assert {c.name for c in back.concepts} == {"Person", "Employee"}
     assert _concept(back, "Employee").extends == ["Person"]
     person = _relationships(back, "Person")
     # Value types come back as the built-in they were built on, and the

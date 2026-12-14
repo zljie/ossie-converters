@@ -34,6 +34,7 @@ import ohi_linkml
 from ossie.models import OssieOntologyModel
 from ossie_ontology.converter.spec_to_ossie.converter import SpecToOssieConverter
 from ossie_ontology.model import FormulaFactory, MappingFormulaFactory, OssieOntology
+from ossie_ontology.vendor.linkml import from_linkml_json
 
 
 class LinkmlToOssieConverter:
@@ -98,11 +99,11 @@ class LinkmlToOssieConverter:
         The shorter path when the caller only wants to write the Ossie document
         out rather than build the runtime model.
         """
-        return OssieOntologyModel.from_ossie_yaml(
+        return from_linkml_json(
             schema.ossie(
                 pruning_mode=pruning_mode,
                 tree_root=tree_root,
-                format="yaml",
+                format="json",
                 metadata_language=metadata_language,
             )
         )

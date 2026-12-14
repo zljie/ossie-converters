@@ -508,13 +508,16 @@ def _check_identifying_relationship(relationship: Relationship, reference: str, 
 
 
 def _check_field_datatype(field: DatasetField, expected_type: Concept | None) -> None:
-    """Reject a column whose declared `datatype` cannot hold *expected_type*.
+    """Reject source values that cannot be read as *expected_type* without loss.
 
     Fields are never typed by the mappings that read them, so one column may
     feed several value types. What is checked is the field's own `datatype`
     against the builtin *expected_type* bottoms out in: an `Integer` column
     can key a `StoreNr` that extends `Integer`, a `String` one cannot. A
-    `DateTimeTz` column counts as `DateTime`, the builtin it is read as. Nothing
+    `DateTimeTz` column counts as `DateTime`, the builtin it is read as. An
+    Integer source can supply Decimal values without loss: a read mapping does
+    not require its column to represent every possible value of the concept.
+    The reverse direction and floating-point coercions are not implicit. Nothing
     is checked when the field declares no datatype (or `Opaque`), or when the
     expected type does not reduce to a single builtin.
     """
@@ -522,6 +525,8 @@ def _check_field_datatype(field: DatasetField, expected_type: Concept | None) ->
         return
     root = expected_type.primitive_root
     if root is None or root.name == "Any" or root.name == field.datatype.builtin_name:
+        return
+    if field.datatype is DataType.INTEGER and root.name == "Decimal":
         return
     owner = f"{field.dataset.name}." if field.dataset is not None else ""
     via = f", which extends '{root.name}'" if root is not expected_type else ""
@@ -536,8 +541,10 @@ def _check_value_type_wrapper(formula: Formula, expression: str, expected_type: 
     """Check a mapping expression wrapped in a value type, `StoreNr(T.id)`.
 
     The wrapper must be the type the mapping reads or a subtype of it, and a
-    wrapped column must still hold the wrapper's base type: the wrapper is a
-    cast, not a conversion. A formula the factory did not parse has no wrapper.
+    wrapped column must still be readable as the wrapper's base type. Wrapping
+    does not retype the source field or enable lossy coercions; the lossless
+    Integer-to-Decimal read follows the same rule as a bare column reference.
+    A formula the factory did not parse has no wrapper.
     """
     found = MappingFormulaValidator.value_type_wrapper(formula)
     if found is None:

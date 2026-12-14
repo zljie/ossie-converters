@@ -33,11 +33,10 @@ The conversion goes through [LinkML](https://linkml.io/): Ossie → LinkML → S
 
 Since [apache/ossie#850](https://github.com/apache/ossie/pull/850), an Ossie
 ontology lists its concepts under `concepts` and names each one in `name`. The
-converter reads whichever shape the `ossie` package it is installed with reads.
-The `ossie` submodule pinned in this repository predates #850, so for now that
-is `ontology` and `concept`. The new keys are read once the submodule moves past
-#850 and `apache-ossie-ontology` follows. Either way, LinkML receives
-`ontology` and `concept`, the only shape `neverblink-linkml` reads up to 0.19.0.
+converter follows the pinned schema and uses those new keys. Its
+[shared native boundary](../ontology/README.md#native-linkml-compatibility)
+passes `ontology` and `concept` to `neverblink-linkml` through 0.19.0, preserving
+role references and the other contents while rejecting mixed declarations.
 
 The mapping and its limitations are documented in the ohi LinkML docs, separately for [Ossie to LinkML](https://linkml.ohi.dev/docs/importers/ossie/) and [LinkML to SHACL](https://linkml.ohi.dev/docs/generators/shacl/). In short:
 

@@ -89,6 +89,43 @@ an AST by default. To keep formulas as raw text instead, pass the plain
 `FormulaFactory` and `MappingFormulaFactory` from `ossie_ontology.model`.
 `SpecToOssieConverter` takes the same argument and defaults the same way.
 
+## Native LinkML compatibility
+
+The pinned Ossie schema uses `concepts` for the declaration list and `name`
+for each declaration. Relationship roles and mapping references still use
+`concept`. Public Ossie document parsing follows that schema and rejects old,
+mixed, and malformed declarations.
+
+The LinkML, OWL, RDFS, and SHACL converters share a native-library boundary in
+`ossie_ontology.vendor.linkml`, extending the adapter introduced in #493/#495.
+Released `neverblink-linkml` versions through 0.19.0 still read and emit the
+old `ontology` / `concept` declaration shape. The boundary changes only those
+two keys, validates the resulting document with the pinned Ossie parser, and
+refuses ambiguous mixed shapes, duplicate names, or duplicate JSON keys.
+Concept kinds, role references, annotations, and embedded mapping contents are
+preserved by this adaptation; the native library's output is normalized back
+to the current schema before runtime conversion.
+
+This does not add capabilities to LinkML, OWL, RDFS, or SHACL. Their existing
+warnings continue to report unrepresentable mappings, derivations, and other
+constructs. An Ossie runtime round trip retains embedded mappings; a native
+format that cannot represent them still loses them with its documented warning.
+Standalone mapping documents remain a separate input and are not implicitly
+embedded or reconstructed by these wrappers.
+
+OWL and RDFS additionally check their actual native round trip. Declarations are
+matched by expanded IRIs, and separate warnings report lost concept declarations,
+relationship renaming, changed role concept references, and lost multiplicities.
+For example, a named value type can become its primitive `String` or `Decimal`
+range in RDF; it is not reported as preserved just because the native call succeeds.
+
+In runtime mappings, an `Integer` source field can populate a `Decimal` concept
+without loss, including a custom value type extending `Decimal`. A read mapping
+does not require the source column to hold every value of the target concept.
+The field's datatype and expression remain unchanged. Implicit narrowing from
+Decimal to Integer, floating-point approximations, and text-to-number conversions
+remain rejected.
+
 ## Running the tests
 
 ```bash

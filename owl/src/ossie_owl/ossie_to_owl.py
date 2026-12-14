@@ -36,6 +36,7 @@ import ohi_linkml
 from ossie.models import OssieOntologyModel
 from ossie_ontology.converter.ossie_to_spec.converter import OssieToSpecConverter
 from ossie_ontology.model import OssieOntology
+from ossie_ontology.vendor.linkml import from_linkml_json, rdf_roundtrip_loss_messages, to_linkml_json
 from ossie_ontology.parser import OssieParser
 
 
@@ -55,12 +56,13 @@ class OssieToOwlConverter:
     is not in the output by name: a relationship to it gets the XSD datatype
     it is built on, restricted by its value ranges (`xsd:decimal[>= -90]`).
 
-    The conversion has two steps, and only losses in the first are reported.
     Ossie -> LinkML drops datasets, join paths and metrics
     (`ontology_mappings`), `derived_by` rules and expressions LinkML cannot
     express, and reports each kind with `warnings.warn` (one `UserWarning`).
-    LinkML -> OWL then drops, without any warning, the names of value types
-    other than enumerations. The mapping is documented at
+    LinkML -> OWL can additionally fold named value types into XSD datatypes
+    and change local names or multiplicities on re-import. A native round-trip
+    probe reports those declaration and role-reference changes, grouped by kind.
+    The mapping is documented at
     https://linkml.ohi.dev/docs/importers/ossie/ and
     https://linkml.ohi.dev/docs/generators/owl/
 
@@ -123,8 +125,17 @@ class OssieToOwlConverter:
         # descriptions, ...) are left out: they are about the LinkML in the
         # middle, which the caller never sees. A document that cannot be
         # imported raises SchemaConversionError.
-        with ohi_linkml.load_ossie(spec.to_ossie_yaml(), schema_id=schema_id) as schema:
+        with ohi_linkml.load_ossie(to_linkml_json(spec.to_ossie_json()), schema_id=schema_id) as schema:
             # One line per kind of thing LinkML has no place for, e.g. `derived_by`.
             for warning in schema.not_imported["warnings"]:
                 warnings.warn(warning, UserWarning, stacklevel=3)
-            return schema.owl(format=output_format)
+            result = schema.owl(format=output_format)
+            # The RDF format can additionally lose named value types or rename
+            # relationships. Report the actual native round trip by stable IRI;
+            # a successful LinkML import alone cannot establish their preservation.
+            before = from_linkml_json(schema.ossie(pruning_mode="schema", format="json"))
+            with ohi_linkml.load_owl(result, config={"name": spec.name}) as returned:
+                after = from_linkml_json(returned.ossie(pruning_mode="schema", format="json"))
+            for message in rdf_roundtrip_loss_messages(before, after):
+                warnings.warn(f"OWL round trip: {message}", UserWarning, stacklevel=3)
+            return result

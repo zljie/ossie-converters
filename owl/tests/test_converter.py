@@ -47,15 +47,16 @@ XSD_DECIMAL = URIRef(XSD + "decimal")
 XSD_MIN_INCLUSIVE = URIRef(XSD + "minInclusive")
 XSD_MAX_INCLUSIVE = URIRef(XSD + "maxInclusive")
 
-# A small ontology with a subtype, which drops nothing on the way to OWL.
+# A small ontology with a subtype. A native round trip folds Name into String
+# and derives local relationship names from their stable RDF IRIs.
 PEOPLE_OSSIE = """\
 version: 0.3.0.dev0
 name: People
-ontology:
-- concept: Name
+concepts:
+- name: Name
   type: ValueType
   extends: [String]
-- concept: Person
+- name: Person
   type: EntityType
   identify_by: [name]
   relationships:
@@ -66,10 +67,21 @@ ontology:
   - name: knows
     roles: [{concept: Person}]
     verbalizes: ['{Person} knows {Person}']
-- concept: Employee
+- name: Employee
   type: EntityType
   extends: [Person]
 """
+
+
+def test_native_roundtrip_declaration_losses_are_reported():
+    spec = OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE)
+    with pytest.warns(UserWarning) as caught:
+        OssieToOwlConverter.convert_spec(spec, schema_id="https://example.org/people")
+    messages = [str(warning.message) for warning in caught]
+    assert any("Concept declarations not preserved" in message and "Name (ValueType)" in message for message in messages)
+    assert any("Relationship names changed" in message and "Person.name -> Person.person_name" in message for message in messages)
+    assert any("Role concept references changed" in message and "['Name']" in message and "['String']" in message for message in messages)
+    assert all(warning.filename == __file__ for warning in caught)
 
 # A small OWL ontology: a subclass, a key, an enumeration, a datatype
 # restriction, cardinalities, and a property with no domain.
@@ -130,19 +142,25 @@ lib:shelfMark a owl:DatatypeProperty ;
 
 def _no_warnings(convert, *args, **kwargs):
     """Call *convert*, failing on any warning: only use it for input that
-    crosses over in full, such as People and the library ontology."""
+    crosses over in full, such as importing the library ontology."""
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         return convert(*args, **kwargs)
 
 
+def _people_owl_text(**options) -> str:
+    with pytest.warns(UserWarning) as caught:
+        text = OssieToOwlConverter.convert_spec(
+            OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
+            schema_id="https://example.org/people",
+            **options,
+        )
+    assert all(str(warning.message).startswith("OWL round trip:") for warning in caught)
+    return text
+
+
 def _people_owl(**options) -> Graph:
-    text = _no_warnings(
-        OssieToOwlConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-        **options,
-    )
+    text = _people_owl_text(**options)
     return Graph().parse(data=text, format=options.get("output_format", "turtle"))
 
 
@@ -183,7 +201,7 @@ def library_spec() -> OssieOntologyModel:
 def test_ontology_and_classes(flights_model: OssieOntology, flights_owl: Graph):
     assert (URIRef("https://example.org/flights"), RDF.type, OWL.Ontology) in flights_owl
     entity_types = {
-        c.concept for c in OssieToSpecConverter.convert(flights_model).ontology
+        c.name for c in OssieToSpecConverter.convert(flights_model).concepts
         if c.type == "EntityType"
     }
     # Named classes only: the enumeration's `owl:oneOf` class has no IRI.
@@ -257,12 +275,7 @@ def test_what_owl_cannot_hold_is_warned_about(flights_model: OssieOntology):
 
 
 def test_n_triples():
-    text = _no_warnings(
-        OssieToOwlConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-        output_format="nt",
-    )
+    text = _people_owl_text(output_format="nt")
     assert "PREFIX" not in text
     assert Graph().parse(data=text, format="nt").isomorphic(_people_owl())
 
@@ -295,7 +308,7 @@ def test_convert_and_convert_spec_agree(flights_model: OssieOntology):
 
 
 def _concept(spec: OssieOntologyModel, name: str):
-    return next(c for c in spec.ontology if c.concept == name)
+    return next(c for c in spec.concepts if c.name == name)
 
 
 def _relationships(spec: OssieOntologyModel, concept: str) -> dict:
@@ -350,7 +363,7 @@ def test_property_without_a_domain_is_dropped(library_spec: OssieOntologyModel):
     # An Ossie relationship belongs to a concept, so `lib:related` has nowhere
     # to go, and this is not reported. A concept with no relationships has
     # `relationships: None`, not an empty list.
-    names = {r.name for c in library_spec.ontology for r in c.relationships or ()}
+    names = {r.name for c in library_spec.concepts for r in c.relationships or ()}
     assert "related" not in names
 
 
@@ -422,7 +435,7 @@ def test_pattern_is_parsed():
 def test_n_triples_input(library_spec: OssieOntologyModel):
     n_triples = Graph().parse(data=LIBRARY_OWL, format="turtle").serialize(format="nt")
     from_nt = _no_warnings(OwlToOssieConverter().convert_to_spec, n_triples)
-    assert {c.concept for c in from_nt.ontology} == {c.concept for c in library_spec.ontology}
+    assert {c.name for c in from_nt.concepts} == {c.name for c in library_spec.concepts}
 
 
 def test_ontology_name():
@@ -434,13 +447,9 @@ def test_ontology_name():
 
 
 def test_round_trip_keeps_classes_subtypes_and_counts():
-    owl = _no_warnings(
-        OssieToOwlConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-    )
+    owl = _people_owl_text()
     back = _no_warnings(OwlToOssieConverter().convert_to_spec, owl)
-    assert {c.concept for c in back.ontology} == {"Person", "Employee"}
+    assert {c.name for c in back.concepts} == {"Person", "Employee"}
     assert _concept(back, "Employee").extends == ["Person"]
     person = _relationships(back, "Person")
     # Value types come back as the built-in they were built on, and the
