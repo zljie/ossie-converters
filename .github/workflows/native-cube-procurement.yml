@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 119c881cc33205f400192249645ab7e03d21a879
+          ref: 7c9967aeac9b6136098c485ff5a4f0997f8f2d16
           submodules: true
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -31,6 +31,9 @@ jobs:
         run: |
           git rev-parse HEAD HEAD^{tree}
           git -C ../procurement-source rev-parse HEAD
+          git -C ../ossie fetch origin 753db348f3f1c574433d031fc0b70d32e020066b
+          git -C ../ossie checkout 753db348f3f1c574433d031fc0b70d32e020066b
+          git -C ../ossie rev-parse HEAD
           uv sync
           uv run pytest -q
           uv run python - <<'PY'
@@ -40,6 +43,10 @@ jobs:
           path=Path("../procurement-source/examples/procurement_fulfillment.semantic_model.yaml")
           original=yaml.safe_load(path.read_text())
           print("MODEL_SHA",hashlib.sha256(path.read_bytes()).hexdigest())
+          def no_metadata(value):
+              if isinstance(value,dict):return {k:no_metadata(v) for k,v in value.items() if k!='meta'}
+              if isinstance(value,list):return [no_metadata(v) for v in value]
+              return value
           for direction in ["ManyToOne","OneToMany"]:
               model=copy.deepcopy(original)
               if direction=="OneToMany":
@@ -49,14 +56,17 @@ jobs:
                   rel["cardinality"]=direction
               files,issues=convert_ossie_to_cube(yaml.safe_dump(model,sort_keys=False))
               print("CUBE_ISSUES",direction,[str(i) for i in issues])
-              root=Path("/tmp/procurement-cube")/direction
-              root.mkdir(parents=True,exist_ok=True)
-              for name,content in files.items():
-                  f=root/name
-                  f.parent.mkdir(parents=True,exist_ok=True)
-                  f.write_text(content)
-                  print("CUBE_EXPORTED",direction,name,content)
-              (root/"cube.js").write_text("module.exports = {};\n")
+              for metadata in ['original','stripped']:
+                  variant=direction+'_'+metadata
+                  root=Path('/tmp/procurement-cube')/variant
+                  root.mkdir(parents=True,exist_ok=True)
+                  for name,content in files.items():
+                      if metadata=='stripped':content=yaml.safe_dump(no_metadata(yaml.safe_load(content)),sort_keys=False)
+                      f=root/name
+                      f.parent.mkdir(parents=True,exist_ok=True)
+                      f.write_text(content)
+                      print('CUBE_EXPORTED',variant,name,content)
+                  (root/'cube.js').write_text('module.exports = {};\n')
           PY
       - name: Start ephemeral native Cube and PostgreSQL using recorded image digests
         run: |
@@ -77,7 +87,8 @@ jobs:
           INSERT INTO procurement.order_lines VALUES
           ('A','V01','confirmed','2026-11-01','M01',100,90),('B','V01','confirmed','2026-11-30','M01',50,55),
           ('C','V01','received','2026-11-15','M01',20,0),('D','V02','confirmed','2026-11-15','M01',100,105),
-          ('E','V01','confirmed','2026-12-01','M01',10,15),('F','V01','confirmed','2026-10-31','M01',0,0);
+          ('E','V01','confirmed','2026-12-01','M01',10,15),('F','V01','confirmed','2026-10-31','M01',0,0),
+          ('G','V99','confirmed','2026-11-10','M01',10,5),('H',NULL,'confirmed','2026-11-10','M01',40,20);
           SQL
       - name: Execute actual Cube REST queries in both orientations
         run: |
@@ -122,9 +133,10 @@ jobs:
           date=member("dimensions","planned_receipt_date")
           q={"measures":measures,"dimensions":[supplier],"timeDimensions":[{"dimension":date,"granularity":"month","dateRange":["2026-10-01","2026-12-31"]}],"timezone":"UTC"}
           print("CUBE_NATIVE_QUERY",direction,json.dumps(q))
+          print("CUBE_NATIVE_SQL",direction,json.dumps(call('sql',q)))
           rows=call("load",q)["data"]
           print("CUBE_NATIVE_ROWS",direction,json.dumps(rows))
-          expected={("North Supply","2026-10"):(1,1,0,0,None),("North Supply","2026-11"):(2,2,145,150,100*145/150),("South Supply","2026-11"):(1,1,105,100,105),("North Supply","2026-12"):(1,1,15,10,150)}
+          expected={("North Supply","2026-10"):(1,1,0,0,None),("North Supply","2026-11"):(2,2,145,150,100*145/150),("South Supply","2026-11"):(1,1,105,100,105),("North Supply","2026-12"):(1,1,15,10,150),(None,'2026-11'):(2,2,25,50,50)}
           assert len(rows)==len(expected),rows
           seen=set()
           for row in rows:
@@ -134,15 +146,23 @@ jobs:
                   value=row[name]
                   assert (value is None if target is None else value is not None and math.isclose(float(value),target,rel_tol=1e-8)),(k,name,value,target)
           assert seen==set(expected)
+          filtered=json.loads(json.dumps(q))
+          filtered['filters']=[{'member':supplier,'operator':'equals','values':['North Supply']}]
+          filtered['timeDimensions'][0]['dateRange']=['2026-11-01','2026-11-30']
+          result=call('load',filtered)['data']
+          assert len(result)==1,result
+          for name,target in zip(measures,(2,2,145,150,100*145/150)):
+              assert math.isclose(float(result[0][name]),target,rel_tol=1e-8),(name,result,target)
+          print('CUBE_NATIVE_FILTER_PASS',direction,json.dumps(result))
           q2={"dimensions":["order_lines.line_id","order_lines.needs_review"],"timezone":"UTC"}
           flags=call("load",q2)["data"]
           print("CUBE_NATIVE_FLAGS",direction,json.dumps(flags))
           flagmap={r["order_lines.line_id"]:str(r["order_lines.needs_review"]).lower() for r in flags}
-          assert flagmap["B"]=="true" and flagmap["D"]=="false"
+          assert flagmap['A']=='false' and flagmap['B']=='true' and flagmap['D']=='false'
           print("CUBE_NATIVE_PASS",direction)
           PY
           rc=0
-          for direction in ManyToOne OneToMany; do
+          for direction in ManyToOne_original OneToMany_original ManyToOne_stripped OneToMany_stripped; do
             docker run -d --network procurement-test --name procurement-cube -p 127.0.0.1:4000:4000 -v "/tmp/procurement-cube/$direction:/cube/conf" -e CUBEJS_DEV_MODE=true -e CUBEJS_API_SECRET=fixture-only-secret -e CUBEJS_DB_TYPE=postgres -e CUBEJS_DB_HOST=procurement-db -e CUBEJS_DB_NAME=procurement -e CUBEJS_DB_USER=postgres -e CUBEJS_DB_PASS=fixture-only -e CUBEJS_SCHEMA_PATH=model "$CUBE_IMAGE"
             docker inspect procurement-cube --format '{{json .State}}'
             python /tmp/cube_check.py "$direction" || rc=1
