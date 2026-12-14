@@ -60,6 +60,7 @@ from ._common import (
     instructions_of,
     is_referenceable_name,
     is_simple_identifier,
+    join_roots,
     load_yaml,
     ReferenceTables,
     ossie_expr_to_cube_sql,
@@ -1362,7 +1363,7 @@ def _build_measures(model, cube_names, plan, tables, datasets, relationships,
         if not base_cache:
             base_cache.append(cube_names[_pick_base_cube(
                 name, datasets, (relationships if base_relationships is None
-                                 else base_relationships), base_cube)])
+                                 else base_relationships), base_cube, cube_names)])
         return base_cache[0]
 
     # Every measure name the metrics will produce, reserved up front. Allocating part
@@ -1433,6 +1434,7 @@ def _build_measures(model, cube_names, plan, tables, datasets, relationships,
                 native_name = refs.native_name(mname_raw)
                 measure = {"name": native_name, "sql": public_sql, "type": "number"}
                 _apply_measure_metadata(metric, measure, stash, expression_dialect)
+                measure.setdefault("meta", {}).setdefault("ossie", {})["dataset_agg"] = True
                 _record_model_metric_name(measure, mname_raw, mname, stash, issues, target)
                 _place(measures_by_cube, target, measure, name)
                 continue
@@ -1647,7 +1649,7 @@ def _restored_model_metric(metric, restored_fields, tables, cube_names):
     if expression.get("nonportable_dialects") is not None:
         restored["nonportable_dialects"] = [
             {**entry, "expression": rewrite(entry["expression"], entry["dialect"])}
-            if entry["dialect"] in {*SQL_DIALECT_READERS, DIALECT_OSSIE_SQL} else dict(entry)
+            if entry["dialect"] in SQL_DIALECT_READERS else dict(entry)
             for entry in expression["nonportable_dialects"]
         ]
     return {**metric, "expression": restored}
@@ -1735,16 +1737,17 @@ def _build_dataset_measures(datasets, cube_names, plan, tables, measures_by_cube
                 qualified, target, mname, stash, plan, refs, expression_dialect=used)
         # Store the local expression with its scope, rather than handing the
         # model-level importer an unqualified expression in the wrong namespace.
-        translated = {**metric, "expression": {"nonportable_dialects": [
-            {"dialect": used, "expression": qualified}]}}
-        _apply_measure_metadata(translated, measure, stash, used)
+        # The local origin below preserves top-level sql. If a native edit invalidates
+        # it, the new Cube formula must use the import dialect, never an opaque label.
+        native_dialect = None if used == DIALECT_OSSIE_SQL else used
+        _apply_measure_metadata({**metric, "expression": {}}, measure, stash, native_dialect)
         if aliases and restored_expression.get("nonportable_dialects"):
             # Fields re-import under their sanitized Cube identifiers. A local
             # expression must name those fields too, rather than restore dangling
             # references such as "Net Amount" when its field is now net_amount.
             entries = []
             for entry in restored_expression.get("nonportable_dialects") or []:
-                if entry["dialect"] not in {*SQL_DIALECT_READERS, DIALECT_OSSIE_SQL}:
+                if entry["dialect"] not in SQL_DIALECT_READERS:
                     issues.add(
                         IssueType.APPROXIMATED, scope,
                         f"field names were sanitized, but the opaque "
@@ -1808,7 +1811,15 @@ def _bind_same_dataset_agg(expr, local_measure_names):
         tree = sqlglot.parse_one(expr)
     except sqlglot.errors.ParseError:
         return None
-    calls = [n for n in tree.walk() if isinstance(n, sqlglot.exp.Anonymous) and n.name.upper() == "AGG"]
+    # SQLGlot models AGG as its own Func in current releases, while older
+    # supported releases leave it Anonymous. Its argument is `this` in the
+    # former and `expressions` in the latter; iter_expressions handles both.
+    calls = [
+        node for node in tree.walk()
+        if isinstance(node, sqlglot.exp.Func)
+        and (node.sql_name().upper() == "AGG"
+             or isinstance(node, sqlglot.exp.Anonymous) and node.name.upper() == "AGG")
+    ]
     if not calls:
         return None
     targets, replacements = set(), []
@@ -1816,7 +1827,7 @@ def _bind_same_dataset_agg(expr, local_measure_names):
     while marker in expr:
         marker += "x"
     for i, call in enumerate(calls):
-        args = call.expressions
+        args = list(call.iter_expressions())
         if len(args) != 1 or not isinstance(args[0], sqlglot.exp.Column) or len(args[0].parts) != 2:
             raise ConversionError("AGG requires a qualified dataset metric reference")
         key = tuple(normalize_identifier(p.name) for p in args[0].parts)
@@ -1827,13 +1838,17 @@ def _bind_same_dataset_agg(expr, local_measure_names):
         targets.add(target)
         token = f"{marker}{i}__"
         replacements.append((token, "{" + name + "}"))
-        call.replace(sqlglot.exp.column(token)) if call is not tree else None
         if call is tree:
             tree = sqlglot.exp.column(token)
+        else:
+            call.replace(sqlglot.exp.column(token))
     if len(targets) != 1:
         raise ConversionError("AGG across datasets is not yet supported")
     names = {key for key, _ in replacements}
-    if any(not isinstance(c, sqlglot.exp.Column) or c.name not in names or len(c.parts) != 1 for c in tree.find_all(sqlglot.exp.Column)) or any(isinstance(n, (sqlglot.exp.AggFunc, sqlglot.exp.Query, sqlglot.exp.Window)) for n in tree.walk()):
+    if (any(c.name not in names or len(c.parts) != 1
+            for c in tree.find_all(sqlglot.exp.Column))
+            or any(isinstance(n, (sqlglot.exp.AggFunc, sqlglot.exp.Query, sqlglot.exp.Window))
+                   for n in tree.walk())):
         raise ConversionError("AGG composition must be scalar and read only its bound measures")
     sql = escape_braces_for_cube(tree.sql())
     for token, ref in replacements:
@@ -2677,15 +2692,20 @@ def _build_views(model, model_stash, cube_names, relationships, datasets,
         cube_names, relationships,
         cube_names[_pick_base_cube(model.get("name", "<unnamed>"), datasets,
                                   (relationships if base_relationships is None
-                                   else base_relationships), base_cube)],
+                                   else base_relationships), base_cube, cube_names)],
         emitted_members, vname, issues)
     out[view_file(vname)] = [view]
     return out
 
 
-def _pick_base_cube(model_name, datasets, relationships, hint):
+def _pick_base_cube(model_name, datasets, relationships, hint, cube_names):
     """Choose the cube a generated view is rooted at: an explicit hint, else the
-    dataset that is never a relationship `to` (the FK sink of a many-to-one star)."""
+    one dataset that no Cube join targets.
+
+    A join is declared on `from` unless the CUBE stash puts it on `to`
+    (`declared_join_ends`), so for plain many-to-one relationships this is the FK
+    sink of the star. Counting `to` instead rooted the view on the wrong side of a
+    join declared on `to`, and Cube cannot follow that join from there."""
     if hint is not None:
         if hint not in datasets:
             raise ConversionError(
@@ -2697,14 +2717,11 @@ def _pick_base_cube(model_name, datasets, relationships, hint):
         raise ConversionError(
             f"Model '{model_name}': {len(datasets)} datasets but no relationships; "
             f"name the view's base cube with --base-cube.")
-    incoming = {name: 0 for name in datasets}
-    for rel in relationships:
-        incoming[rel["to"]] += 1
-    roots = [n for n in datasets if incoming[n] == 0]
+    roots = join_roots(datasets, relationships, cube_names)
     if not roots:
         raise ConversionError(
-            f"Model '{model_name}': every dataset is a relationship target (the "
-            f"graph has a cycle); name the view's base cube with --base-cube.")
+            f"Model '{model_name}': every dataset is the target of a Cube join (the "
+            f"join graph has a cycle); name the view's base cube with --base-cube.")
     if len(roots) > 1:
         raise ConversionError(
             f"Model '{model_name}': multiple candidate base cubes {sorted(roots)}; "
