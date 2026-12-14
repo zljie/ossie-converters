@@ -125,6 +125,8 @@ class OssieToRdfsConverter:
                 warnings.warn(warning, UserWarning, stacklevel=3)
             result = schema.rdfs(format=output_format)
             before = from_linkml_json(schema.ossie(pruning_mode="schema", format="json"))
+            for message in rdf_roundtrip_loss_messages(spec, before):
+                warnings.warn(f"LinkML projection: {message}", UserWarning, stacklevel=3)
             with ohi_linkml.load_owl(result, config={"name": spec.name}) as returned:
                 after = from_linkml_json(returned.ossie(pruning_mode="schema", format="json"))
             for message in rdf_roundtrip_loss_messages(before, after):

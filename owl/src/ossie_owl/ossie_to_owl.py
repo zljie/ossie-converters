@@ -134,6 +134,8 @@ class OssieToOwlConverter:
             # relationships. Report the actual native round trip by stable IRI;
             # a successful LinkML import alone cannot establish their preservation.
             before = from_linkml_json(schema.ossie(pruning_mode="schema", format="json"))
+            for message in rdf_roundtrip_loss_messages(spec, before):
+                warnings.warn(f"LinkML projection: {message}", UserWarning, stacklevel=3)
             with ohi_linkml.load_owl(result, config={"name": spec.name}) as returned:
                 after = from_linkml_json(returned.ossie(pruning_mode="schema", format="json"))
             for message in rdf_roundtrip_loss_messages(before, after):

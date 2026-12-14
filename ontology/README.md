@@ -113,6 +113,11 @@ format that cannot represent them still loses them with its documented warning.
 Standalone mapping documents remain a separate input and are not implicitly
 embedded or reconstructed by these wrappers.
 
+All four native exporters compare the source with its LinkML projection, so
+losses in that first step are explicit too. For example, a non-key `OneToOne`
+relationship can return as `ManyToOne`; each downstream exporter reports that
+change even if it retains the projected multiplicity in its own output.
+
 OWL and RDFS additionally check their actual native round trip. Declarations are
 matched by expanded IRIs, and separate warnings report lost concept declarations,
 relationship renaming, changed role concept references, and lost multiplicities.

@@ -32,7 +32,7 @@ import ohi_linkml
 from ossie.models import OssieOntologyModel
 from ossie_ontology.converter.ossie_to_spec.converter import OssieToSpecConverter
 from ossie_ontology.model import OssieOntology
-from ossie_ontology.vendor.linkml import to_linkml_json
+from ossie_ontology.vendor.linkml import from_linkml_json, rdf_roundtrip_loss_messages, to_linkml_json
 
 
 class OssieToLinkmlConverter:
@@ -81,12 +81,11 @@ class OssieToLinkmlConverter:
     def _convert_spec(spec: OssieOntologyModel, schema_id: str | None, output_format: str) -> str:
         # Called straight from both public methods, so stacklevel=3 always points
         # the warnings at the caller's code rather than at this module.
-        result = ohi_linkml.from_ossie(
-            to_linkml_json(spec.to_ossie_json()),
-            schema_id=schema_id,
-            format=output_format,
-        )
-        # One line per kind of thing LinkML has no place for, e.g. `derived_by`.
-        for warning in result["warnings"]:
-            warnings.warn(warning, UserWarning, stacklevel=3)
-        return result["schema"]
+        with ohi_linkml.load_ossie(to_linkml_json(spec.to_ossie_json()), schema_id=schema_id) as schema:
+            # One line per kind of thing LinkML has no place for, e.g. `derived_by`.
+            for warning in schema.not_imported["warnings"]:
+                warnings.warn(warning, UserWarning, stacklevel=3)
+            projected = from_linkml_json(schema.ossie(pruning_mode="schema", format="json"))
+            for message in rdf_roundtrip_loss_messages(spec, projected):
+                warnings.warn(f"LinkML projection: {message}", UserWarning, stacklevel=3)
+            return schema.serialize(format=output_format)

@@ -91,6 +91,18 @@ def _people_document(*, current: bool) -> dict[str, object]:
     return {"version": "0.3.0.dev0", "name": "People", list_key: concepts}
 
 
+def test_non_key_one_to_one_projection_loss_is_reported():
+    document = _people_document(current=PINNED_OSSIE_READS_CONCEPTS)
+    declarations = document["concepts" if PINNED_OSSIE_READS_CONCEPTS else "ontology"]
+    declarations[2].pop("identify_by")
+    spec = OssieOntologyModel.model_validate(document)
+    with pytest.warns(UserWarning) as caught:
+        OssieToShaclConverter.convert_spec(spec)
+    expected = "LinkML projection: Relationship multiplicities changed (1): Person.name: OneToOne -> ManyToOne"
+    assert [str(warning.message) for warning in caught] == [expected]
+    assert all(warning.filename == __file__ for warning in caught)
+
+
 def _convert(spec: OssieOntologyModel, **options) -> Graph:
     """Convert *spec* into a graph of shapes, failing on any warning: only use
     it for ontologies that SHACL can hold in full, such as People."""

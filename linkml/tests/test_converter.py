@@ -49,6 +49,24 @@ def flights_linkml(flights_model: OssieOntology) -> str:
 
 # ----- Ossie -> LinkML ---------------------------------------------------
 
+def test_non_key_one_to_one_projection_loss_is_reported():
+    spec = OssieOntologyModel.model_validate({
+        "version": "0.3.0.dev0", "name": "Suppliers",
+        "concepts": [{"name": "Supplier", "type": "EntityType", "relationships": [{
+            "name": "code", "roles": [{"concept": "String"}],
+            "verbalizes": ["{Supplier} has code {String}"], "multiplicity": "OneToOne",
+        }]}],
+    })
+    with pytest.warns(UserWarning) as caught:
+        native = OssieToLinkmlConverter.convert_spec(spec)
+    expected = "LinkML projection: Relationship multiplicities changed (1): Supplier.code: OneToOne -> ManyToOne"
+    assert [str(warning.message) for warning in caught] == [expected]
+    assert all(warning.filename == __file__ for warning in caught)
+    with ohi_linkml.load_string(native) as schema:
+        returned = LinkmlToOssieConverter().convert_to_spec(schema, pruning_mode="schema")
+    assert returned.concepts[0].relationships[0].multiplicity == "ManyToOne"
+
+
 def test_schema_loads_without_errors(flights_linkml: str):
     with ohi_linkml.load_string(flights_linkml) as schema:
         # A schema can load and still have errors against it, so check the

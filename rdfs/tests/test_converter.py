@@ -81,6 +81,15 @@ def test_native_roundtrip_declaration_losses_are_reported():
     assert any("Relationship multiplicities changed" in message for message in messages)
     assert all(warning.filename == __file__ for warning in caught)
 
+
+def test_non_key_one_to_one_projection_loss_is_reported():
+    spec = OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE.replace("  identify_by: [name]\n", ""))
+    with pytest.warns(UserWarning) as caught:
+        OssieToRdfsConverter.convert_spec(spec)
+    expected = "LinkML projection: Relationship multiplicities changed (1): Person.name: OneToOne -> ManyToOne"
+    assert expected in [str(warning.message) for warning in caught]
+    assert all(warning.filename == __file__ for warning in caught)
+
 # A small RDFS vocabulary: classes with a subclass, and properties with a
 # datatype, a class, rdfs:Literal and no domain at all as their range.
 LIBRARY_RDFS = """\

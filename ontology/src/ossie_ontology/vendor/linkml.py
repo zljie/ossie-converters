@@ -104,11 +104,12 @@ def from_linkml_json(document_json: str) -> OssieOntologyModel:
 
 
 def rdf_roundtrip_loss_messages(before: OssieOntologyModel, after: OssieOntologyModel) -> list[str]:
-    """Describe declaration losses observed in an actual native RDF round trip.
+    """Describe declaration losses observed in native projections or round trips.
 
-    ``before`` is the native LinkML projection, which already carries the IRIs
-    that the RDF generator uses. Match declarations by those stable IRIs rather
-    than guessing which snake_case name corresponds to which source relationship.
+    For the first LinkML projection, source declarations without IRIs retain
+    their exact local names. For subsequent RDF conversion, ``before`` is that
+    projection, which carries the generator's IRIs. Match by those stable IRIs
+    rather than guessing which snake_case name is a source relationship.
     Qualified and full IRIs are compared after expanding the document prefixes.
     """
     def concepts(document):

@@ -33,6 +33,7 @@ import ohi_linkml
 from ossie.models import OssieOntologyModel
 from ossie_ontology.converter.ossie_to_spec.converter import OssieToSpecConverter
 from ossie_ontology.model import OssieOntology
+from ossie_ontology.vendor.linkml import from_linkml_json, rdf_roundtrip_loss_messages
 from ossie_ontology.vendor.linkml import to_linkml_json as _linkml_compatible_json
 
 
@@ -107,4 +108,7 @@ class OssieToShaclConverter:
             # One line per kind of thing LinkML has no place for, e.g. `derived_by`.
             for warning in schema.not_imported["warnings"]:
                 warnings.warn(warning, UserWarning, stacklevel=3)
+            projected = from_linkml_json(schema.ossie(pruning_mode="schema", format="json"))
+            for message in rdf_roundtrip_loss_messages(spec, projected):
+                warnings.warn(f"LinkML projection: {message}", UserWarning, stacklevel=3)
             return schema.shacl(format=output_format, open=not closed)
