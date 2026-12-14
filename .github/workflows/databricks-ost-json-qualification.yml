@@ -34,6 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -70,11 +71,11 @@ jobs:
         env:
           OSSIE_REPO: ${{ github.workspace }}/core-current
         run: |
-          uv run pytest -q tests/test_ost_case_collection.py
-          uv run pytest -q tests/test_query.py -k 'a27_json or a28_json or e29_json or e30_json or e31_json'
+          uv run pytest -q tests/test_ost_case_collection.py --tb=short
+          uv run pytest -q tests/test_query.py --tb=short -k 'a27_json or a28_json or e29_json or e30_json or e31_json'
       - name: Full current suite (do not regenerate golden snapshots)
         if: always()
         working-directory: databricks
         env:
           OSSIE_REPO: ${{ github.workspace }}/core-current
-        run: uv run pytest -q
+        run: uv run pytest -q --tb=short
