@@ -59,6 +59,7 @@ jobs:
           file=src/ossie_dbt/ossie_to_msi.py
           cp "$file" /tmp/ossie_to_msi.fixed.py
           trap 'cp /tmp/ossie_to_msi.fixed.py "$file"' EXIT
+          git fetch --no-tags --depth=1 origin 4987ff79cc8b33a4387ff6da6f58f6223525055b
           git show 4987ff79cc8b33a4387ff6da6f58f6223525055b:dbt/src/ossie_dbt/ossie_to_msi.py > "$file"
           set +e
           ../.native-venv/bin/python -m pytest -q tests/test_ossie_to_msi.py -k qualification --junitxml=../native-query-evidence/negative.xml | tee ../native-query-evidence/negative.log
