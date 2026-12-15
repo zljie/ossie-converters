@@ -345,6 +345,29 @@ def main():
                     "stale": sorted(stale), "passed": True})
                 native_case(direction + "/edited/" + change, engine_for(edited), metric_names, [], [month + " AND " + north], values(expected))
 
+        # Separate synthetic mutation: keep the authored physical table and
+        # formal fixture intact. A logical field and source column share a name.
+        for direction in ("ManyToOne", "OneToMany"):
+            mutated = deployment_model(direction)
+            dataset = mutated["datasets"][0]
+            field = next(f for f in dataset["fields"] if f["name"] == "accepted_qty")
+            field["expression"] = {"sql": "accepted_qty / 10.0"}
+            field["datatype"] = "Decimal"
+            dataset["metrics"].extend([
+                {"name": "collision_guard", "expression": {"sql": "SUM(accepted_qty)"}},
+                {"name": "physical_guard", "expression": {"sql": "SUM(source.accepted_qty)"}},
+            ])
+            mutated["metrics"].append({"name": "collision_guard", "expression": {
+                "sql": "SUM(order_lines.accepted_qty) OVER (ORDER BY order_lines.line_id)"}})
+            converted = OssieToMSIConverter().convert(OssieSemanticModel.model_validate(mutated))
+            actual_issues = {(i.issue_type.value, i.element_name) for i in converted.issues}
+            assert actual_issues == {("UNSUPPORTED_METRIC_EXPRESSION", "collision_guard")}, actual_issues
+            for metadata in ("original", "removed"):
+                native_case(direction + "/" + metadata + "/qualified-name",
+                            engine_for(converted.output, strip=metadata == "removed"),
+                            ["collision_guard", "physical_guard"], [], [month + " AND " + north],
+                            values({"collision_guard": 14.5, "physical_guard": 145}))
+
         # Explicit additional edge records, after the unchanged six-row baseline.
         client.execute("INSERT INTO procurement.suppliers VALUES ('S03','V03','ossie_ref_0')")
         client.execute("INSERT INTO procurement.order_lines VALUES "

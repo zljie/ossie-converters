@@ -1082,6 +1082,46 @@ class TestOssieToMSIDatasetScopedMetrics:
         assert [metric.name for metric in result.output.metrics] == ["total"]
         assert result.issues == [ConverterIssue(ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED, "returns.total")]
 
+    def test_qualification_failed_root_does_not_claim_name(self) -> None:
+        doc = _ossie_doc(
+            datasets=self._orders_and_returns(orders_metrics=[_ossie_metric("total", "SUM(amount)")]),
+            metrics=[_ossie_metric("total", "SUM(returns.amount) OVER (ORDER BY returns.return_id)")],
+        )
+        result = OssieToMSIConverter().convert(doc)
+        assert result.issues == [ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "total")]
+        (metric,) = result.output.metrics
+        assert metric.name == "total"
+        assert metric.type_params.metric_aggregation_params.semantic_model == "orders"
+        assert SemanticManifestValidator().validate_semantic_manifest(result.output).errors == ()
+
+    def test_qualification_failed_dataset_does_not_claim_name(self) -> None:
+        doc = _ossie_doc(datasets=self._orders_and_returns(
+            orders_metrics=[_ossie_metric("total", "SUM(amount) OVER (ORDER BY order_id)")],
+            returns_metrics=[_ossie_metric("total", "SUM(amount)")],
+        ))
+        result = OssieToMSIConverter().convert(doc)
+        assert result.issues == [ConverterIssue(ConverterIssueType.UNSUPPORTED_METRIC_EXPRESSION, "orders.total")]
+        (metric,) = result.output.metrics
+        assert metric.name == "total"
+        assert metric.type_params.metric_aggregation_params.semantic_model == "returns"
+        assert SemanticManifestValidator().validate_semantic_manifest(result.output).errors == ()
+
+    def test_qualification_logical_and_physical_same_name(self) -> None:
+        doc = _ossie_doc(datasets=[_ossie_dataset(
+            "orders",
+            fields=[_ossie_field("order_id"), _ossie_field("amount", "amount_cents / 100")],
+            primary_key=["order_id"],
+            metrics=[_ossie_metric("logical_amount", "SUM(amount)"),
+                     _ossie_metric("raw_amount", "SUM(source.amount)")],
+        )])
+        result = OssieToMSIConverter().convert(doc)
+        assert result.issues == []
+        metrics = {metric.name: metric for metric in result.output.metrics}
+        assert sqlglot.parse_one(metrics["logical_amount"].type_params.expr).sql() in (
+            "amount_cents / 100", "(amount_cents / 100)"
+        )
+        assert metrics["raw_amount"].type_params.expr == "amount"
+
     def test_ratio_sub_metric_names_avoid_dataset_metric_names(self) -> None:
         doc = _ossie_doc(
             datasets=self._orders_and_returns(orders_metrics=[_ossie_metric("rate_numerator", "SUM(amount)")]),

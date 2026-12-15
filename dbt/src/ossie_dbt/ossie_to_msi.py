@@ -624,9 +624,6 @@ class OssieToMSIConverter:
         for dataset in ossie_sm.datasets:
             for metric in dataset.metrics or []:
                 element_name = f"{dataset.name}.{metric.name}"
-                if metric.name in declared_names:
-                    issues.append(ConverterIssue(ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED, element_name))
-                    continue
                 declared_names.add(metric.name)
                 to_convert.append((metric, element_name, [dataset], True))
 
@@ -636,6 +633,15 @@ class OssieToMSIConverter:
         origins = []
         pending_agg = []
         for metric, element_name, datasets, dataset_scoped in to_convert:
+            # A failed ordinary metric must not block a later valid metric.
+            # Keep deferred model-level AGG names reserved until their
+            # dependencies have been resolved; their collision policy is unchanged.
+            if dataset_scoped and (
+                any(emitted.name == metric.name for emitted in metrics)
+                or any(root.name == metric.name for root, _, _ in pending_agg)
+            ):
+                issues.append(ConverterIssue(ConverterIssueType.DUPLICATE_METRIC_NAME_DROPPED, element_name))
+                continue
             dialect_expr = self._get_dialect_expression(metric.expression, sql_only=True)
             if not dataset_scoped and dialect_expr is not None:
                 dialect = self._sql_dialect(dialect_expr.dialect)
