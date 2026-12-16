@@ -1,0 +1,152 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to you under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied.
+name: Procurement composite relationship diagnostic qualification
+on:
+  push:
+    branches: [ci/procurement-composite-relationship-20261216]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: apache/ossie-converters
+          ref: a4e777fa4cc1bc59fb9cc5e8fe9a606d5b7651fd
+          path: upstream
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: NeroHin/ossie-converters
+          ref: 5ef9c8c3f453f4a2e800a3ffe294cf60b2debccf
+          path: candidate
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/OSI
+          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
+          path: procurement-source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Compare actual CLI round trips on fixed source and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          for repo in upstream candidate; do
+            git -C "$repo" rev-parse HEAD HEAD^{tree}
+            git -C "$repo/ossie" rev-parse HEAD
+          done
+          cat > "$RUNNER_TEMP/qualify.py" <<'PY'
+          import copy, json, pathlib, sqlite3, subprocess, sys
+          import yaml
+          mode, source, output = sys.argv[1:]
+          out = pathlib.Path(output)
+          out.mkdir(parents=True, exist_ok=True)
+          original = yaml.safe_load(pathlib.Path(source).read_text())
+          def run_cli(args, stem):
+              p = subprocess.run(["ossie-dbt", *args], text=True, capture_output=True, check=False)
+              (out / (stem + ".stdout")).write_text(p.stdout)
+              (out / (stem + ".stderr")).write_text(p.stderr)
+              assert p.returncode == 0, (stem, p.returncode, p.stderr)
+              return p.stderr
+          def variant(reverse, compound):
+              d = copy.deepcopy(original)
+              if compound:
+                  for ds in d["datasets"]:
+                      ds["fields"].append({"name":"plant_code","datatype":"String","expression":{"sql":"plant_code"}})
+                  d["datasets"][0]["source"] = d["datasets"][0]["source"].replace("SELECT line_id, supplier_code,", "SELECT line_id, supplier_code, plant_code,")
+                  d["datasets"][1].pop("unique_keys")
+                  r = d["relationships"][0]
+                  r["from_columns"].append("plant_code")
+                  r["to_columns"].append("plant_code")
+              if reverse:
+                  r = d["relationships"][0]
+                  r["from"],r["to"] = r["to"],r["from"]
+                  r["from_columns"],r["to_columns"] = r["to_columns"],r["from_columns"]
+                  r["cardinality"] = "OneToMany"
+              return d
+          result = {}
+          for reverse in (False, True):
+              for compound in (False, True):
+                  stem = ("reverse" if reverse else "forward") + ("_composite" if compound else "_single")
+                  ip, mp, op = [str(out / (stem + suffix)) for suffix in (".yaml",".json",".returned.yaml")]
+                  pathlib.Path(ip).write_text(yaml.safe_dump(variant(reverse, compound), sort_keys=False))
+                  stderr = run_cli(["ossie-to-msi","-i",ip,"-o",mp], stem + "_export")
+                  run_cli(["msi-to-ossie","-i",mp,"-o",op], stem + "_import")
+                  count = stderr.count("COMPOSITE_RELATIONSHIP_LOSS")
+                  assert count == int(mode == "candidate" and compound), (stem, stderr)
+                  if count:
+                      assert "order_line_supplier" in stderr
+                  returned = yaml.safe_load(pathlib.Path(op).read_text())
+                  rels = returned.get("relationships") or []
+                  relevant = [r for r in rels if {r["from"],r["to"]} == {"order_lines","suppliers"}]
+                  if compound:
+                      assert not any(set(r["from_columns"]) == {"supplier_code","plant_code"} and set(r["to_columns"]) == {"supplier_code","plant_code"} for r in relevant), relevant
+                  else:
+                      assert any(r["from_columns"] == ["supplier_code"] and r["to_columns"] == ["supplier_code"] for r in relevant), relevant
+                  result[stem] = {"diagnostic_count":count,"returned_relationships":relevant}
+          # Independent reference SQL on a synthetic two-plant business variant.
+          # This is not a MetricFlow run and is not the original procurement fixture.
+          c = sqlite3.connect(":memory:")
+          c.executescript("""
+          CREATE TABLE facts(line_id TEXT, supplier_code TEXT, plant_code TEXT, accepted INTEGER, ordered INTEGER);
+          CREATE TABLE suppliers(supplier_code TEXT, plant_code TEXT);
+          INSERT INTO facts VALUES ('A','V01','P1',90,100),('B','V01','P1',55,50);
+          INSERT INTO suppliers VALUES ('V01','P1'),('V01','P2');
+          """)
+          def quantities(join):
+              return c.execute("SELECT COUNT(*), COUNT(DISTINCT line_id), SUM(accepted), SUM(ordered) FROM facts f JOIN suppliers s ON " + join).fetchone()
+          correct = quantities("f.supplier_code=s.supplier_code AND f.plant_code=s.plant_code")
+          partial = quantities("f.supplier_code=s.supplier_code")
+          assert correct == (2,2,145,150) and partial == (4,2,290,300)
+          result["reference_sql_only"] = {"compound":correct,"partial":partial}
+          (out / "summary.json").write_text(json.dumps(result, indent=2))
+          print(json.dumps(result, indent=2))
+          PY
+          for repo in upstream candidate; do
+            (
+              cd "$repo"
+              uv run --locked --project dbt python "$RUNNER_TEMP/qualify.py" "$repo" "$GITHUB_WORKSPACE/procurement-source/examples/procurement_fulfillment.semantic_model.yaml" "$GITHUB_WORKSPACE/evidence/$repo"
+            )
+          done
+          python - <<'PY'
+          import json, pathlib
+          p = pathlib.Path("evidence")
+          for stem in ("forward_single","reverse_single","forward_composite","reverse_composite"):
+              for suffix in (".json",".returned.yaml"):
+                  name = stem + suffix
+                  assert (p/"upstream"/name).read_bytes() == (p/"candidate"/name).read_bytes(), name
+          print("All four manifests and returned YAML are byte-identical before/after; diagnostic only.")
+          PY
+      - name: Candidate regression suite
+        working-directory: candidate
+        run: |
+          set -o pipefail
+          uv run --locked --project dbt pytest -q dbt/tests | tee "$GITHUB_WORKSPACE/evidence/candidate-suite.log"
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: procurement-composite-relationship-evidence
+          path: evidence
+          retention-days: 14
