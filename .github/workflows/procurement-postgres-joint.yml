@@ -10,7 +10,7 @@
 name: Procurement PostgreSQL joint candidate qualification
 on:
   push:
-    branches: [ci/procurement-postgres-joint-20261217]
+    branches: [ci/procurement-postgres-boolean-20261218]
 permissions:
   contents: read
 jobs:
@@ -62,7 +62,7 @@ jobs:
           mkdir -p evidence
           git -C candidate config user.email "qualification@example.invalid"
           git -C candidate config user.name "Qualification CI"
-          git -C candidate fetch --no-tags https://github.com/NeroHin/ossie-converters.git 880b388fc65137a1558def8afe44ea81dd50fa89
+          git -C candidate fetch --no-tags https://github.com/NeroHin/ossie-converters.git 894854b224dd46e0e901ef219f1646ca6efda82a
           git -C candidate merge --no-edit FETCH_HEAD
           git -C candidate rev-parse HEAD HEAD^{tree} HEAD^1 HEAD^2 | tee evidence/integration.txt
       - name: Execute exported expressions on isolated PostgreSQL
@@ -92,12 +92,12 @@ jobs:
               "minimum": "LEAST(accepted_qty, NULLIF(ordered_qty, 0))",
               "bounded_rate": "GREATEST(accepted_qty / NULLIF(ordered_qty, 0), 0.95)",
           }
-          def exported(name, expr, override):
+          def exported(name, expr, override, datatype="Decimal"):
               d = copy.deepcopy(original)
               e = {"sql": expr}
               if override:
                   e["nonportable_dialects"] = [{"dialect": "POSTGRES", "expression": expr}]
-              d["datasets"][0]["fields"].append({"name":name,"datatype":"Decimal","dimension":{},"expression":e})
+              d["datasets"][0]["fields"].append({"name":name,"datatype":datatype,"dimension":{},"expression":e})
               model = OssieSemanticModel.model_validate(d)
               if target == "dbt":
                   from ossie_dbt.ossie_to_msi import OssieToMSIConverter
@@ -134,6 +134,24 @@ jobs:
                   except Exception as e:
                       result[key] = {"error":repr(e)}
                       errors.append(key)
+          # Exercise the new NOT precedence fix with actual converter SQL.
+          for function,other in (("GREATEST","TRUE"),("LEAST","FALSE")):
+              for operand in ("NOT TRUE","NOT FALSE","NOT CAST(NULL AS BOOLEAN)","NOT (accepted_qty > 0)"):
+                  expr=f"{function}({operand}, {other})"
+                  sql=exported("boolean_result",expr,False,"Boolean").replace("$"+"{TABLE}","v")
+                  q="SELECT line_id, ("+sql+")::text FROM (VALUES ('A',90),('B',55),('D',105),('F',3),('N',NULL)) v(line_id,accepted_qty) ORDER BY line_id"
+                  p=subprocess.run(["docker","exec",os.environ["PG_CONTAINER"],"psql","-U","postgres","-v","ON_ERROR_STOP=1","-At","-F","|","-c",q],capture_output=True,text=True,check=True)
+                  actual=[x.split("|")[1] or None for x in p.stdout.splitlines()]
+                  expected=[other.lower()]*5
+                  if operand=="NOT CAST(NULL AS BOOLEAN)": expected=[None]*5
+                  elif operand=="NOT (accepted_qty > 0)": expected[-1]=None
+                  key=function+" "+operand
+                  result[key]={"sql":sql,"actual":actual,"expected":expected}
+                  if actual!=expected: errors.append(key)
+          # Negative control: unparenthesized NOT is applied to IS NULL.
+          p=subprocess.run(["docker","exec",os.environ["PG_CONTAINER"],"psql","-U","postgres","-At","-F","|","-c","SELECT (NOT TRUE IS NULL)::text, ((NOT TRUE) IS NULL)::text"],capture_output=True,text=True,check=True)
+          assert p.stdout.strip()=="true|false",p.stdout
+          result["precedence_negative_control"]=p.stdout.strip()
           path = root / "evidence" / (target+".json")
           path.write_text(json.dumps(result,indent=2))
           print(json.dumps(result,indent=2))
