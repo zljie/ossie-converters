@@ -1,0 +1,158 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to you under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License. You may obtain a copy at http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software distributed
+# under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+# CONDITIONS OF ANY KIND, either express or implied.
+name: Procurement PostgreSQL joint candidate qualification
+on:
+  push:
+    branches: [ci/procurement-postgres-joint-20261217]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: combined
+            repo: NeroHin/ossie-converters
+            sha: d35d12388dc03434dbdb88e2f9da6d1465517b30
+    services:
+      postgres:
+        image: postgres:16.8
+        env:
+          POSTGRES_PASSWORD: local_test_only
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          submodules: true
+          persist-credentials: false
+          path: candidate
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/OSI
+          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
+          path: procurement-source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Integrate exact community candidate heads
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git -C candidate config user.email "qualification@example.invalid"
+          git -C candidate config user.name "Qualification CI"
+          git -C candidate fetch --no-tags https://github.com/NeroHin/ossie-converters.git 880b388fc65137a1558def8afe44ea81dd50fa89
+          git -C candidate merge --no-edit FETCH_HEAD
+          git -C candidate rev-parse HEAD HEAD^{tree} HEAD^1 HEAD^2 | tee evidence/integration.txt
+      - name: Execute exported expressions on isolated PostgreSQL
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          MODE: ${{ matrix.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git -C candidate rev-parse HEAD HEAD^{tree} | tee evidence/tree.txt
+          git -C candidate/ossie rev-parse HEAD | tee -a evidence/tree.txt
+          docker exec "$PG_CONTAINER" psql -U postgres -Atc 'SELECT version()' | tee evidence/postgres.txt
+          cat > "$RUNNER_TEMP/qualify.py" <<'PY'
+          import copy, json, os, pathlib, subprocess, sys
+          import yaml
+          from ossie import OssieSemanticModel, OssieDialect
+          target = sys.argv[1]
+          root = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          src = root / "procurement-source/examples/procurement_fulfillment.semantic_model.yaml"
+          original = yaml.safe_load(src.read_text())
+          # Extra field expressions on the unchanged official model; synthetic
+          # rows below exercise integer, zero and NULL cases, not production data.
+          tests = {
+              "rate": "accepted_qty / NULLIF(ordered_qty, 0)",
+              "maximum": "GREATEST(accepted_qty, NULLIF(ordered_qty, 0))",
+              "minimum": "LEAST(accepted_qty, NULLIF(ordered_qty, 0))",
+              "bounded_rate": "GREATEST(accepted_qty / NULLIF(ordered_qty, 0), 0.95)",
+          }
+          def exported(name, expr, override):
+              d = copy.deepcopy(original)
+              e = {"sql": expr}
+              if override:
+                  e["nonportable_dialects"] = [{"dialect": "POSTGRES", "expression": expr}]
+              d["datasets"][0]["fields"].append({"name":name,"datatype":"Decimal","dimension":{},"expression":e})
+              model = OssieSemanticModel.model_validate(d)
+              if target == "dbt":
+                  from ossie_dbt.ossie_to_msi import OssieToMSIConverter
+                  r = OssieToMSIConverter(dialect=OssieDialect.POSTGRES).convert(model)
+                  sm = next(x for x in r.output.semantic_models if x.name == "order_lines")
+                  return next(x.expr for x in sm.dimensions if x.name == name)
+              from ossie_lightdash import OssieToLightdashConverter
+              r = OssieToLightdashConverter(OssieDialect.POSTGRES).convert(model)
+              m = next(x for x in r.output["models"] if x["name"] == "order_lines")
+              return next(x["meta"]["dimension"]["sql"] for x in m["columns"] if x["name"] == name)
+          def run(sql):
+              # Only substitute the documented Lightdash table placeholder.
+              sql = sql.replace("$"+"{TABLE}", "v")
+              q = "SELECT line_id, ("+sql+")::numeric FROM (VALUES ('A',90,100),('B',55,50),('D',105,100),('F',3,0),('N',NULL,50)) v(line_id,accepted_qty,ordered_qty) ORDER BY line_id"
+              p = subprocess.run(["docker","exec",os.environ["PG_CONTAINER"],"psql","-U","postgres","-v","ON_ERROR_STOP=1","-At","-F","|","-c",q],capture_output=True,text=True,check=True)
+              from decimal import Decimal
+              return [None if not x.split("|")[1] else str(Decimal(x.split("|")[1]).normalize()) for x in p.stdout.splitlines()]
+          expected_base = {"rate":["0","1","1",None,None],"maximum":["1E+2","55","105","3","5E+1"],"minimum":["9E+1","5E+1","1E+2","3","5E+1"],"bounded_rate":["0.95","1","1","0.95","0.95"]}
+          expected_fixed = {"rate":["0.9","1.1","1.05",None,None],"maximum":["1E+2","55","105",None,None],"minimum":["9E+1","5E+1","1E+2",None,None],"bounded_rate":["0.95","1.1","1.05",None,None]}
+          result = {}
+          errors = []
+          mode = os.environ["MODE"]
+          for name,expr in tests.items():
+              for override in (False,True):
+                  key = name + ("_explicit" if override else "_portable")
+                  try:
+                      sql = exported(name,expr,override)
+                      actual = run(sql)
+                      fix = not override and mode=="combined"
+                      expected = (expected_fixed if fix else expected_base)[name]
+                      result[key] = {"sql":sql,"actual":actual,"expected":expected}
+                      if actual != expected:
+                          errors.append(key)
+                  except Exception as e:
+                      result[key] = {"error":repr(e)}
+                      errors.append(key)
+          path = root / "evidence" / (target+".json")
+          path.write_text(json.dumps(result,indent=2))
+          print(json.dumps(result,indent=2))
+          assert not errors, errors
+          PY
+          cd candidate
+          uv run --locked --project dbt python "$RUNNER_TEMP/qualify.py" dbt
+          uv run --locked --project lightdash python "$RUNNER_TEMP/qualify.py" lightdash
+      - name: Integrated regression suites
+        working-directory: candidate
+        shell: bash
+        run: |
+          set -eo pipefail
+          uv run --locked --project dbt pytest -q dbt/tests | tee "$GITHUB_WORKSPACE/evidence/dbt-suite.log"
+          uv run --locked --project lightdash pytest -q lightdash/tests | tee "$GITHUB_WORKSPACE/evidence/lightdash-suite.log"
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: procurement-postgres-${{ matrix.mode }}
+          path: evidence
+          retention-days: 14
