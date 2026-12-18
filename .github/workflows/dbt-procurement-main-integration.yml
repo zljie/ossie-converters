@@ -2,7 +2,7 @@
 name: Procurement dbt reviewed current-main resolution
 on:
   push:
-    branches: [ci/dbt-procurement-main-resolution-20261218]
+    branches: [ci/dbt-procurement-main-joined-resolution-20261218]
 permissions:
   contents: read
 jobs:
@@ -51,6 +51,10 @@ jobs:
                 python dbt/native/resolve_current_main.py | tee integration-evidence/resolution.log
                 git diff --cached --check
                 git commit -m "Merge fixed main with reviewed scope and upstream semantic resolutions"
+              elif [ "$target" = 1102cc12f42d324a47f078a465184490877e9871 ]; then
+                python dbt/native/resolve_joined_filter.py | tee integration-evidence/joined-resolution.log
+                git diff --cached --check
+                git commit -m "Integrate exported field validation with scoped metrics and provenance"
               else
                 echo 'NEXT_MERGE_CONFLICT: preserve evidence without blanket resolution'
                 exit "$rc"
