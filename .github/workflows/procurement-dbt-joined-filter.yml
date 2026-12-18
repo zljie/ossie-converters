@@ -1,0 +1,93 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership. The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+name: Procurement joined filter qualification
+on:
+  push:
+    branches: [ci/procurement-dbt-joined-filter-20261218]
+permissions:
+  contents: read
+jobs:
+  joined-filter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: apache/ossie-converters
+          ref: a94596d9cb781982a703653e147dc1af58a6fcb5
+          path: under-test
+          fetch-depth: 0
+          submodules: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/OSI
+          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
+          path: procurement-source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Install pinned native stack
+        run: |
+          set -euo pipefail
+          git -C under-test rev-parse HEAD HEAD^{tree}
+          git -C under-test/ossie rev-parse HEAD
+          uv venv .native-venv --python 3.12
+          uv pip install --python .native-venv/bin/python -r dbt/native/requirements.txt -e under-test/ossie/python -e under-test/dbt
+      - name: Negative control on actual main
+        working-directory: under-test
+        run: |
+          set -euo pipefail
+          ../.native-venv/bin/python ../dbt/native/joined_filter_qualification.py --phase baseline --source ../procurement-source/examples/procurement_fulfillment.semantic_model.yaml --core ossie --output ../joined-filter-evidence/baseline
+      - name: Integrate exact author candidates without rewriting their history
+        working-directory: under-test
+        run: |
+          set -euo pipefail
+          git config user.name "Verification"
+          git config user.email "verification@example.invalid"
+          git fetch origin refs/pull/648/head refs/pull/650/head
+          git cat-file -e 64f4893cd9fa72293f8e7ccd2bb29a4f2b7a0d26^{commit}
+          git cat-file -e 1102cc12f42d324a47f078a465184490877e9871^{commit}
+          git merge --no-edit --no-ff 64f4893cd9fa72293f8e7ccd2bb29a4f2b7a0d26
+          git merge --no-edit --no-ff 1102cc12f42d324a47f078a465184490877e9871
+          git rev-parse HEAD HEAD^{tree}
+          git submodule update --init ossie
+      - name: Run full dbt converter regression
+        working-directory: under-test/dbt
+        run: |
+          set -o pipefail
+          mkdir -p ../../joined-filter-evidence
+          ../../.native-venv/bin/python -m pytest -q --junitxml=../../joined-filter-evidence/dbt.xml | tee ../../joined-filter-evidence/dbt.log
+      - name: Execute actual MetricFlow queries against joined candidate
+        working-directory: under-test
+        run: |
+          set -euo pipefail
+          ../.native-venv/bin/python ../dbt/native/joined_filter_qualification.py --phase candidate --source ../procurement-source/examples/procurement_fulfillment.semantic_model.yaml --core ossie --output ../joined-filter-evidence/candidate
+      - name: Preserve verification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: procurement-joined-filter-evidence
+          path: joined-filter-evidence
+          retention-days: 14
