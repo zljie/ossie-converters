@@ -1,8 +1,8 @@
 # Fork-only, read-only upstream merge and native verification.
-name: Procurement dbt current-main integration qualification
+name: Procurement dbt reviewed current-main resolution
 on:
   push:
-    branches: [ci/dbt-procurement-main-integration-20261218]
+    branches: [ci/dbt-procurement-main-resolution-20261218]
 permissions:
   contents: read
 jobs:
@@ -47,8 +47,14 @@ jobs:
               git diff --name-only --diff-filter=U | tee integration-evidence/conflicts.txt
               git ls-files -u | tee integration-evidence/stages.txt
               git diff --cc > integration-evidence/conflict.diff
-              echo 'MERGE_CONFLICT: no blanket conflict resolution; no native pass claimed'
-              exit "$rc"
+              if [ "$target" = a94596d9cb781982a703653e147dc1af58a6fcb5 ]; then
+                python dbt/native/resolve_current_main.py | tee integration-evidence/resolution.log
+                git diff --cached --check
+                git commit -m "Merge fixed main with reviewed scope and upstream semantic resolutions"
+              else
+                echo 'NEXT_MERGE_CONFLICT: preserve evidence without blanket resolution'
+                exit "$rc"
+              fi
             fi
             git rev-parse HEAD HEAD^{tree} | tee -a integration-evidence/commits.txt
           done
