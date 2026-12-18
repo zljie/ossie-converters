@@ -1,10 +1,10 @@
 # Fork-only, read-only upstream merge and native verification.
-name: Persist exact previously tested procurement dbt tree
+name: Preserve exact procurement dbt source as Git bundle
 on:
   push:
     branches: [ci/persist-dbt-procurement-20261219]
 permissions:
-  contents: write
+  contents: read
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -57,21 +57,21 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD^{tree})" = cc3fcbaf531a6b5abad7de63dae590a56abf4523
           git rev-parse HEAD HEAD^{tree} | tee integration-evidence/published-source.txt
-      - name: Publish to new fork-only branch without force
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Preserve exact tested history without remote writes
         run: |
           set -euo pipefail
-          test "$GITHUB_REPOSITORY" = zljie/ossie-converters
-          test "$(git rev-parse HEAD^{tree})" = cc3fcbaf531a6b5abad7de63dae590a56abf4523
-          gh auth setup-git
-          git push https://github.com/zljie/ossie-converters.git HEAD:refs/heads/fix/dbt-procurement-integrated-20261219
-          git ls-remote https://github.com/zljie/ossie-converters.git refs/heads/fix/dbt-procurement-integrated-20261219 | tee integration-evidence/published-ref.txt
-          test "$(cut -f1 integration-evidence/published-ref.txt)" = "$(git rev-parse HEAD)"
+          git branch handoff/dbt-procurement-integrated-20261219 HEAD
+          git bundle create integration-evidence/dbt-procurement-integrated.bundle refs/heads/handoff/dbt-procurement-integrated-20261219
+          git bundle verify integration-evidence/dbt-procurement-integrated.bundle
+          git bundle list-heads integration-evidence/dbt-procurement-integrated.bundle | tee integration-evidence/bundle-head.txt
+          sha256sum integration-evidence/dbt-procurement-integrated.bundle | tee integration-evidence/bundle-sha256.txt
+          git log -1 --format='%H %T %P' > integration-evidence/source-parents.txt
+          git ls-tree HEAD ossie > integration-evidence/core-gitlink.txt
+          printf '%s\n' 753db348f3f1c574433d031fc0b70d32e020066b > integration-evidence/qualified-core.txt
       - name: Preserve exact results and integration blockers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dbt-current-main-integration-evidence
+          name: dbt-exact-source-handoff
           path: integration-evidence
-          retention-days: 14
+          retention-days: 90
