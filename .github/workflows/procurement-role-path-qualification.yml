@@ -193,11 +193,19 @@ jobs:
           old = "    tagged = {\n        item[\"dialect\"]: item.get(\"expression\")\n        for item in expr.get(\"nonportable_dialects\", [])\n    }\n    sql = expr.get(\"sql\") or tagged.get(\"OSSIE_SQL_2026\") or tagged.get(\"ANSI_SQL\")"
           assert text.count(old) == 1, repr(old)
           path.write_text(text.replace(old, '    # Tagged dialect entries are opaque to the portable diagnostic.\n    sql = expr.get("sql")'))
+          # Preserve the legacy fixture and its negative observation; add an explicit
+          # portable positive control rather than reclassifying its ANSI_SQL entry.
+          test_path = Path("interop/tests/test_join_paths.py")
+          tests = test_path.read_text()
+          old_test = '    result = analyze(model, validator.module)\n    assert result["unresolved_metrics"] == ["bare", "broken", "vendor"]\n    assert result["impact"]["orders_to_customer"]["possible"] == ["total_amount"]'
+          new_test = '    result = analyze(model, validator.module)\n    assert result["unresolved_metrics"] == ["bare", "broken", "total_amount", "vendor"]\n    assert result["impact"]["orders_to_customer"]["possible"] == []\n    metric = next(m for m in model["metrics"] if m["name"] == "total_amount")\n    metric["expression"]["sql"] = "SUM(orders.amount)"\n    result = analyze(model, validator.module)\n    assert result["unresolved_metrics"] == ["bare", "broken", "vendor"]\n    assert result["impact"]["orders_to_customer"]["possible"] == ["total_amount"]'
+          assert tests.count(old_test) == 1
+          test_path.write_text(tests.replace(old_test, new_test))
           PY
           git add -N interop/tests/test_join_paths_opaque_qualification.py
           git diff --check
-          git diff --binary HEAD -- interop/join_paths.py interop/tests/test_join_paths_opaque_qualification.py > ../evidence/role-path-opaque-correction.patch
-          git add interop/join_paths.py interop/tests/test_join_paths_opaque_qualification.py
+          git diff --binary HEAD -- interop/join_paths.py interop/tests/test_join_paths.py interop/tests/test_join_paths_opaque_qualification.py > ../evidence/role-path-opaque-correction.patch
+          git add interop/join_paths.py interop/tests/test_join_paths.py interop/tests/test_join_paths_opaque_qualification.py
           git write-tree | tee ../evidence/opaque-corrected-tree.txt
           uv run --project interop --locked --group execution pytest interop/tests/test_join_paths.py interop/tests/test_join_paths_opaque_qualification.py -q --junitxml=../evidence/opaque-after.xml | tee ../evidence/opaque-after.log
           uv run --project interop --locked --group execution pytest interop/tests -q --junitxml=../evidence/interop-after.xml | tee ../evidence/interop-after.log
