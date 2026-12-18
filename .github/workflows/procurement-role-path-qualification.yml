@@ -131,6 +131,76 @@ jobs:
           (evidence/"results.json").write_text(json.dumps(out,indent=2))
           print(json.dumps(out,indent=2))
           PY
+      - name: Negative control and narrow opaque-expression diagnostic correction
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          cat > interop/tests/test_join_paths_opaque_qualification.py <<'PY'
+          from copy import deepcopy
+          from pathlib import Path
+          import pytest
+          from interop.checks import Validator
+          from interop.join_paths import analyze
+
+          ROOT = Path(__file__).resolve().parents[2]
+          EVIDENCE = ROOT.parent / "evidence"
+
+          @pytest.fixture(scope="module")
+          def inputs():
+              validator = Validator(ROOT)
+              model, messages = validator.validate(EVIDENCE / "opaque-role-model.yaml")
+              assert not messages["errors"], messages
+              return model, validator.module
+
+          @pytest.mark.parametrize("name", ["opaque_ansi", "opaque_ossie"])
+          def test_tagged_only_is_unresolved(inputs, name):
+              model, spec = inputs
+              report = analyze(model, spec)
+              assert name in report["unresolved_metrics"]
+              assert all(name not in entry["possible"] for entry in report["impact"].values())
+
+          def test_top_level_sql_precedes_opaque_tag(inputs):
+              model, spec = inputs
+              model = deepcopy(model)
+              model["metrics"].append({
+                  "name": "scope_control",
+                  "expression": {
+                      "sql": "SUM(order_lines.accepted_qty)",
+                      "nonportable_dialects": [
+                          {"dialect":"OSSIE_SQL_2026","expression":"SUM(suppliers.supplier_code)"}
+                      ],
+                  },
+              })
+              report = analyze(model, spec)
+              assert "scope_control" not in report["unresolved_metrics"]
+              assert "scope_control" in report["impact"]["order_line_supplier"]["possible"]
+          PY
+          set +e
+          uv run --project interop --locked --group execution pytest interop/tests/test_join_paths_opaque_qualification.py -q --junitxml=../evidence/opaque-before.xml 2>&1 | tee ../evidence/opaque-before.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" = 1
+          python - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          root = ET.parse("../evidence/opaque-before.xml")
+          cases = root.findall(".//testcase")
+          assert len(cases) == 3 and not root.findall(".//error")
+          fails = {c.attrib["name"] for c in cases if c.find("failure") is not None}
+          assert fails == {"test_tagged_only_is_unresolved[opaque_ansi]", "test_tagged_only_is_unresolved[opaque_ossie]"}, fails
+          path = Path("interop/join_paths.py")
+          text = path.read_text()
+          old = "    tagged = {\n        item[\"dialect\"]: item.get(\"expression\")\n        for item in expr.get(\"nonportable_dialects\", [])\n    }\n    sql = expr.get(\"sql\") or tagged.get(\"OSSIE_SQL_2026\") or tagged.get(\"ANSI_SQL\")"
+          assert text.count(old) == 1, repr(old)
+          path.write_text(text.replace(old, '    # Tagged dialect entries are opaque to the portable diagnostic.\n    sql = expr.get("sql")'))
+          PY
+          git add -N interop/tests/test_join_paths_opaque_qualification.py
+          git diff --check
+          git diff --binary HEAD -- interop/join_paths.py interop/tests/test_join_paths_opaque_qualification.py > ../evidence/role-path-opaque-correction.patch
+          git add interop/join_paths.py interop/tests/test_join_paths_opaque_qualification.py
+          git write-tree | tee ../evidence/opaque-corrected-tree.txt
+          uv run --project interop --locked --group execution pytest interop/tests/test_join_paths.py interop/tests/test_join_paths_opaque_qualification.py -q --junitxml=../evidence/opaque-after.xml | tee ../evidence/opaque-after.log
+          uv run --project interop --locked --group execution pytest interop/tests -q --junitxml=../evidence/interop-after.xml | tee ../evidence/interop-after.log
       - name: Preserve qualification evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
