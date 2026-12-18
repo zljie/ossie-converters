@@ -1,10 +1,10 @@
 # Fork-only, read-only upstream merge and native verification.
-name: Procurement dbt reviewed current-main resolution
+name: Persist exact previously tested procurement dbt tree
 on:
   push:
-    branches: [ci/dbt-procurement-main-joined-resolution-20261218]
+    branches: [ci/persist-dbt-procurement-20261219]
 permissions:
-  contents: read
+  contents: write
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -12,21 +12,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: da6e66f59910d28aa7f780eccce05ac42bd61779
           fetch-depth: 0
           submodules: true
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: zljie/OSI
-          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
-          path: procurement-source
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
-        with:
-          version: '0.12.19'
       - name: Merge current upstream and exact related candidates or preserve conflicts
         run: |
           set -euo pipefail
@@ -34,7 +23,7 @@ jobs:
           git config user.name "Verification"
           git config user.email "verification@example.invalid"
           git remote add apache https://github.com/apache/ossie-converters.git
-          git fetch --no-tags apache a94596d9cb781982a703653e147dc1af58a6fcb5 refs/pull/648/head refs/pull/650/head
+          git fetch --no-tags apache a94596d9cb781982a703653e147dc1af58a6fcb5 64f4893cd9fa72293f8e7ccd2bb29a4f2b7a0d26 1102cc12f42d324a47f078a465184490877e9871
           git rev-parse HEAD HEAD^{tree} > integration-evidence/start.txt
           for target in a94596d9cb781982a703653e147dc1af58a6fcb5 64f4893cd9fa72293f8e7ccd2bb29a4f2b7a0d26 1102cc12f42d324a47f078a465184490877e9871; do
             echo "MERGING $target" | tee -a integration-evidence/merge.log
@@ -63,22 +52,22 @@ jobs:
             git rev-parse HEAD HEAD^{tree} | tee -a integration-evidence/commits.txt
           done
           git submodule update --init ossie
-      - name: Pin previously qualified Core and install native stack
+      - name: Verify exact previously accepted tree
         run: |
-          git -C ossie fetch --no-tags origin 753db348f3f1c574433d031fc0b70d32e020066b
-          git -C ossie checkout --detach 753db348f3f1c574433d031fc0b70d32e020066b
-          uv venv .native-venv --python 3.12
-          uv pip install --python .native-venv/bin/python -r dbt/native/requirements.txt -e ossie/python -e dbt
-      - name: Full dbt regression
-        working-directory: dbt
+          set -euo pipefail
+          test "$(git rev-parse HEAD^{tree})" = cc3fcbaf531a6b5abad7de63dae590a56abf4523
+          git rev-parse HEAD HEAD^{tree} | tee integration-evidence/published-source.txt
+      - name: Publish to new fork-only branch without force
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -o pipefail
-          ../.native-venv/bin/python -m pytest -q --junitxml=../integration-evidence/dbt.xml | tee ../integration-evidence/dbt.log
-      - name: Unmodified formal procurement fixture through actual MetricFlow
-        run: |
-          .native-venv/bin/python dbt/native/procurement_query.py \
-            --source procurement-source/examples/procurement_fulfillment.semantic_model.yaml \
-            --core ossie --output integration-evidence/native
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = zljie/ossie-converters
+          test "$(git rev-parse HEAD^{tree})" = cc3fcbaf531a6b5abad7de63dae590a56abf4523
+          gh auth setup-git
+          git push https://github.com/zljie/ossie-converters.git HEAD:refs/heads/fix/dbt-procurement-integrated-20261219
+          git ls-remote https://github.com/zljie/ossie-converters.git refs/heads/fix/dbt-procurement-integrated-20261219 | tee integration-evidence/published-ref.txt
+          test "$(cut -f1 integration-evidence/published-ref.txt)" = "$(git rev-parse HEAD)"
       - name: Preserve exact results and integration blockers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
