@@ -1,0 +1,140 @@
+# Fork-only independent validation; no upstream or production writes.
+name: Procurement role-path diagnostic qualification
+on:
+  push:
+    branches: [ci/procurement-role-path-diagnostic-20261219]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: tteon/ossie-converters
+          ref: acee23cc3dccc8fa193056f948e5614e4fe3cb5b
+          submodules: true
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/OSI
+          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
+          path: procurement-source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Exact source and existing diagnostic tests
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          mkdir -p ../evidence
+          git rev-parse HEAD HEAD^{tree} | tee ../evidence/candidate.txt
+          git -C ossie rev-parse HEAD | tee ../evidence/core.txt
+          uv run --project interop --locked --group execution pytest interop/tests/test_join_paths.py -q --junitxml=../evidence/author-tests.xml | tee ../evidence/author-tests.log
+      - name: Formal procurement control, synthetic role variant and opaque expression boundary
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          uv run --project interop --locked --group execution python - <<'PY'
+          from pathlib import Path
+          from copy import deepcopy
+          import hashlib, json, sqlite3, yaml
+          from interop.checks import Validator
+          from interop.join_paths import analyze
+          root = Path.cwd()
+          evidence = root.parent / "evidence"
+          source = root.parent / "procurement-source/examples/procurement_fulfillment.semantic_model.yaml"
+          v = Validator(root)
+          model, messages = v.validate(source)
+          assert not messages["errors"], messages
+          assert hashlib.sha256(source.read_bytes()).hexdigest() == "ae5eb28cf55685684271424edbffead0162a74addf611a0acbaf1618521a1fc4"
+          base = analyze(model, v.module)
+          assert not base["ambiguous"]
+          expected = {"order_lines.eligible_lines", "order_lines.distinct_eligible_lines", "order_lines.accepted_units", "order_lines.ordered_units", "fulfillment_pct"}
+          assert set(base["impact"]["order_line_supplier"]["possible"]) == expected, base
+          variant = deepcopy(model)
+          variant["name"] = "procurement_supplier_role_control"
+          variant["datasets"].append({
+              "name": "supplier_assignments", "source": "procurement.supplier_assignments",
+              "primary_key": ["supplier_code"],
+              "fields": [
+                  {"name": "supplier_code", "datatype": "String", "expression": {"sql": "supplier_code"}},
+                  {"name": "contract_supplier_code", "datatype": "String", "expression": {"sql": "contract_supplier_code"}}
+              ]})
+          variant["relationships"].extend([
+              {"name": "order_line_assignment", "from": "order_lines", "to": "supplier_assignments", "from_columns": ["supplier_code"], "to_columns": ["supplier_code"], "cardinality": "ManyToOne"},
+              {"name": "assignment_contract_supplier", "from": "supplier_assignments", "to": "suppliers", "from_columns": ["contract_supplier_code"], "to_columns": ["supplier_code"], "cardinality": "ManyToOne"}
+          ])
+          path = evidence / "synthetic-role-model.yaml"
+          path.write_text(yaml.safe_dump(variant, sort_keys=False))
+          validated, messages = v.validate(path)
+          assert not messages["errors"], messages
+          binding = {"metric": "fulfillment_pct", "from": "order_lines", "to": "suppliers", "join_path": ["order_line_assignment", "assignment_contract_supplier"]}
+          report = analyze(validated, v.module, [binding])
+          pair = next(x for x in report["ambiguous"] if x["from"]=="order_lines" and x["to"]=="suppliers")
+          assert pair["code"]=="E_AMBIGUOUS_PATH"
+          assert sorted(pair["paths"]) == sorted([["order_line_supplier"], binding["join_path"]])
+          assert report["impact"]["order_line_supplier"]["bound"]==[]
+          assert report["impact"]["order_line_assignment"]["bound"]==["fulfillment_pct"]
+          reversed_variant = deepcopy(validated)
+          for edge in reversed_variant["relationships"]:
+              edge["from"], edge["to"] = edge["to"], edge["from"]
+              edge["from_columns"], edge["to_columns"] = edge["to_columns"], edge["from_columns"]
+              edge["cardinality"] = "OneToMany"
+          assert analyze(reversed_variant, v.module, [binding])==report
+          for path_steps in [[], ["assignment_contract_supplier","order_line_assignment"], ["nonexistent"], ["order_line_assignment"]]:
+              try:
+                  analyze(validated, v.module, [dict(binding, join_path=path_steps)])
+              except ValueError:
+                  pass
+              else:
+                  raise AssertionError("invalid path accepted: "+str(path_steps))
+          removed = deepcopy(validated)
+          removed["relationships"] = [r for r in removed["relationships"] if r["name"] != "assignment_contract_supplier"]
+          try:
+              analyze(removed, v.module, [binding])
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("stale binding accepted")
+          opaque = deepcopy(validated)
+          for dialect, name in [("OSSIE_SQL_2026","opaque_ossie"), ("ANSI_SQL","opaque_ansi")]:
+              opaque["metrics"].append({"name": name, "expression": {"nonportable_dialects": [{"dialect": dialect, "expression": "SUM(order_lines.accepted_qty)"}]}})
+          opaque_path=evidence/"opaque-role-model.yaml"
+          opaque_path.write_text(yaml.safe_dump(opaque,sort_keys=False))
+          opaque_valid, opaque_messages=v.validate(opaque_path)
+          assert not opaque_messages["errors"], opaque_messages
+          observed=analyze(opaque_valid,v.module)
+          expected_opaque={"opaque_ossie","opaque_ansi"}
+          incorrectly_inferred=sorted(expected_opaque & set(observed["impact"]["order_line_supplier"]["possible"]))
+          # Diagnostic only: a failure to keep opaque entries unresolved is recorded,
+          # not counted as a conformance pass or used to change author code.
+          conn=sqlite3.connect(":memory:")
+          conn.executescript("""
+          CREATE TABLE order_lines(line_id TEXT, supplier_code TEXT, accepted INTEGER, ordered INTEGER);
+          INSERT INTO order_lines VALUES ('A','V01',90,100),('B','V01',55,50);
+          CREATE TABLE suppliers(supplier_code TEXT, supplier_name TEXT);
+          INSERT INTO suppliers VALUES ('V01','North Supply'),('V02','South Supply');
+          CREATE TABLE supplier_assignments(supplier_code TEXT, contract_supplier_code TEXT);
+          INSERT INTO supplier_assignments VALUES ('V01','V02');
+          """)
+          direct=conn.execute("SELECT s.supplier_name,SUM(o.accepted),SUM(o.ordered) FROM order_lines o JOIN suppliers s ON o.supplier_code=s.supplier_code GROUP BY 1").fetchall()
+          indirect=conn.execute("SELECT s.supplier_name,SUM(o.accepted),SUM(o.ordered) FROM order_lines o JOIN supplier_assignments a ON o.supplier_code=a.supplier_code JOIN suppliers s ON a.contract_supplier_code=s.supplier_code GROUP BY 1").fetchall()
+          assert direct==[("North Supply",145,150)] and indirect==[("South Supply",145,150)]
+          out={"base":base,"synthetic_role":report,"reversed_equal":True,"invalid_bindings_rejected":5,"opaque_observed":observed,"opaque_incorrectly_inferred":incorrectly_inferred,"opaque_expected_unresolved":sorted(expected_opaque),"opaque_actual_unresolved":observed["unresolved_metrics"],"reference_sql_only":{"direct":direct,"indirect":indirect},"source_sha256":hashlib.sha256(source.read_bytes()).hexdigest()}
+          (evidence/"results.json").write_text(json.dumps(out,indent=2))
+          print(json.dumps(out,indent=2))
+          PY
+      - name: Preserve qualification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: procurement-role-path-evidence
+          path: evidence
+          retention-days: 90
