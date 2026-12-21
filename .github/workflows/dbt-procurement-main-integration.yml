@@ -1,8 +1,8 @@
 # Fork-only, read-only upstream merge and native verification.
-name: Preserve exact procurement dbt source as Git bundle
+name: Procurement dbt integration with December 21 upstream
 on:
   push:
-    branches: [ci/persist-dbt-procurement-20261219]
+    branches: [ci/dbt-current-main-20261222]
 permissions:
   contents: read
 jobs:
@@ -57,21 +57,71 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD^{tree})" = cc3fcbaf531a6b5abad7de63dae590a56abf4523
           git rev-parse HEAD HEAD^{tree} | tee integration-evidence/published-source.txt
+      - name: Merge fixed latest upstream without discarding conflicts
+        run: |
+          set -euo pipefail
+          git fetch --no-tags apache fb84844e4a24c2db009b94573c3584e628661fc1
+          set +e
+          git merge --no-edit --no-ff fb84844e4a24c2db009b94573c3584e628661fc1 2>&1 | tee integration-evidence/latest-merge.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          git status --short > integration-evidence/latest-status.txt
+          if [ "$rc" -ne 0 ]; then
+            git diff --name-only --diff-filter=U | tee integration-evidence/latest-conflicts.txt
+            git ls-files -u | tee integration-evidence/latest-stages.txt
+            git diff --cc > integration-evidence/latest-conflict.diff
+            mkdir -p integration-evidence/conflict-stages
+            while IFS= read -r f; do
+              for i in 1 2 3; do
+                mkdir -p "integration-evidence/conflict-stages/$i/$(dirname "$f")"
+                git show ":$i:$f" > "integration-evidence/conflict-stages/$i/$f" || true
+              done
+            done < integration-evidence/latest-conflicts.txt
+            exit "$rc"
+          fi
+          git rev-parse HEAD HEAD^{tree} | tee integration-evidence/latest-tree.txt
+          git submodule update --init ossie
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: zljie/OSI
+          ref: a41a7f859104b7feb3921ba9ceab288c827eb287
+          path: procurement-source
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: '0.12.19'
+      - name: Install native stack at newly pinned Core
+        run: |
+          set -euo pipefail
+          test "$(git -C ossie rev-parse HEAD)" = 7a4b0845ecfd11ffbbe1d23cc086398debf96a61
+          uv venv .native-venv --python 3.12
+          uv pip install --python .native-venv/bin/python -r dbt/native/requirements.txt -e ossie/python -e dbt
+      - name: Complete dbt regression
+        working-directory: dbt
+        run: |
+          set -o pipefail
+          ../.native-venv/bin/python -m pytest -q --junitxml=../integration-evidence/dbt.xml | tee ../integration-evidence/dbt.log
+      - name: Original formal procurement through MetricFlow
+        run: |
+          .native-venv/bin/python dbt/native/procurement_query.py --source procurement-source/examples/procurement_fulfillment.semantic_model.yaml --core ossie --output integration-evidence/native
       - name: Preserve exact tested history without remote writes
         run: |
           set -euo pipefail
-          git branch handoff/dbt-procurement-integrated-20261219 HEAD
-          git bundle create integration-evidence/dbt-procurement-integrated.bundle refs/heads/handoff/dbt-procurement-integrated-20261219
+          git branch handoff/dbt-procurement-integrated-20261222 HEAD
+          git bundle create integration-evidence/dbt-procurement-integrated.bundle refs/heads/handoff/dbt-procurement-integrated-20261222
           git bundle verify integration-evidence/dbt-procurement-integrated.bundle
           git bundle list-heads integration-evidence/dbt-procurement-integrated.bundle | tee integration-evidence/bundle-head.txt
           sha256sum integration-evidence/dbt-procurement-integrated.bundle | tee integration-evidence/bundle-sha256.txt
           git log -1 --format='%H %T %P' > integration-evidence/source-parents.txt
           git ls-tree HEAD ossie > integration-evidence/core-gitlink.txt
-          printf '%s\n' 753db348f3f1c574433d031fc0b70d32e020066b > integration-evidence/qualified-core.txt
+          printf '%s\n' 7a4b0845ecfd11ffbbe1d23cc086398debf96a61 > integration-evidence/qualified-core.txt
       - name: Preserve exact results and integration blockers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dbt-exact-source-handoff
+          name: dbt-20261222-integration-evidence
           path: integration-evidence
           retention-days: 90
