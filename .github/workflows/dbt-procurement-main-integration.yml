@@ -22,6 +22,7 @@ jobs:
           mkdir -p integration-evidence
           git config user.name "Verification"
           git config user.email "verification@example.invalid"
+          git show "${{ github.sha }}:dbt/native/resolve_dec21.py" > /tmp/resolve_dec21.py
           git remote add apache https://github.com/apache/ossie-converters.git
           git fetch --no-tags apache a94596d9cb781982a703653e147dc1af58a6fcb5 64f4893cd9fa72293f8e7ccd2bb29a4f2b7a0d26 1102cc12f42d324a47f078a465184490877e9871
           git rev-parse HEAD HEAD^{tree} > integration-evidence/start.txt
@@ -77,7 +78,8 @@ jobs:
                 git show ":$i:$f" > "integration-evidence/conflict-stages/$i/$f" || true
               done
             done < integration-evidence/latest-conflicts.txt
-            exit "$rc"
+            python /tmp/resolve_dec21.py | tee integration-evidence/latest-resolution.log
+            git commit -m "Integrate latest upstream date/filter fixes with scoped metric provenance"
           fi
           git rev-parse HEAD HEAD^{tree} | tee integration-evidence/latest-tree.txt
           git submodule update --init ossie
