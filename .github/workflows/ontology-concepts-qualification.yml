@@ -1,4 +1,4 @@
-name: Ontology Concepts Qualification
+name: Ontology Concepts Qualification (2026-12-22 upstream baseline)
 
 on:
   push:
@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: zljie/ossie-converters
-          ref: 1d121cbd14c3b2df8a75e349971dbf0c014af736
+          ref: fb84844e4a24c2db009b94573c3584e628661fc1
           path: candidate
           submodules: true
           persist-credentials: false
@@ -45,9 +45,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p evidence/tests
-          test "$(git -C candidate rev-parse HEAD)" = "1d121cbd14c3b2df8a75e349971dbf0c014af736"
-          test "$(git -C candidate rev-parse HEAD^{tree})" = "c6c8078b2b689d7ee1d803bd145f3f4f977a36f2"
-          test "$(git -C candidate/ossie rev-parse HEAD)" = "753db348f3f1c574433d031fc0b70d32e020066b"
+          test "$(git -C candidate rev-parse HEAD)" = "fb84844e4a24c2db009b94573c3584e628661fc1"
+          test "$(git -C candidate rev-parse HEAD^{tree})" = "36bbdc1cb01b4dd2113e2d4903ba24c3210bbf04"
+          test "$(git -C candidate/ossie rev-parse HEAD)" = "7a4b0845ecfd11ffbbe1d23cc086398debf96a61"
           test -z "$(git -C candidate status --porcelain)"
           git -C candidate show -s --format=fuller > evidence/identity.txt
           git -C candidate rev-parse HEAD HEAD^{tree} >> evidence/identity.txt
@@ -67,7 +67,7 @@ jobs:
             if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); fi
           done
           test "$failures" -eq 0
-      - name: Verify exact procurement round trips and official validation
+      - name: Verify exact procurement round trips and official validation (unchanged legacy gate)
         if: always()
         shell: bash
         working-directory: candidate/owl
