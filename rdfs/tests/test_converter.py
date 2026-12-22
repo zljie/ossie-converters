@@ -44,7 +44,7 @@ PEOPLE = Namespace("https://example.org/people/")
 XSD_DECIMAL = URIRef("http://www.w3.org/2001/XMLSchema#decimal")
 XSD_STRING = URIRef("http://www.w3.org/2001/XMLSchema#string")
 
-# A small ontology with a subtype, which drops nothing on the way to RDFS.
+# A small ontology with a subtype; RDFS loses the named value type and cardinality.
 PEOPLE_OSSIE = """\
 version: 0.3.0.dev0
 name: People
@@ -103,20 +103,31 @@ lib:related a rdf:Property .
 
 def _no_warnings(convert, *args, **kwargs):
     """Call *convert*, failing on any warning: only use it for input that
-    crosses over in full, such as People and the library vocabulary."""
+    crosses over in full, such as the library vocabulary."""
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         return convert(*args, **kwargs)
 
 
+def _people_rdfs_text(**options) -> str:
+    # The round-trip assertions below already prove this projection is lossy.
+    # Require specific diagnostics rather than suppressing the new warnings.
+    with pytest.warns(UserWarning) as record:
+        text = OssieToRdfsConverter.convert_spec(
+            OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
+            schema_id="https://example.org/people",
+            **options,
+        )
+    messages = [str(w.message) for w in record]
+    assert any("Role concept references changed" in m and "Person.name" in m
+               and "Name" in m and "String" in m for m in messages)
+    assert any("Relationship multiplicities changed" in m and "Person.name" in m
+               and "OneToOne" in m for m in messages)
+    return text
+
+
 def _people_rdfs(**options) -> Graph:
-    text = _no_warnings(
-        OssieToRdfsConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-        **options,
-    )
-    return Graph().parse(data=text, format=options.get("output_format", "turtle"))
+    return Graph().parse(data=_people_rdfs_text(**options), format=options.get("output_format", "turtle"))
 
 
 def _flights_rdfs(model: OssieOntology) -> str:
@@ -192,12 +203,7 @@ def test_what_rdfs_cannot_hold_is_warned_about(flights_model: OssieOntology):
 
 
 def test_n_triples():
-    text = _no_warnings(
-        OssieToRdfsConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-        output_format="nt",
-    )
+    text = _people_rdfs_text(output_format="nt")
     assert "PREFIX" not in text
     assert Graph().parse(data=text, format="nt").isomorphic(_people_rdfs())
 
@@ -345,11 +351,7 @@ def test_ontology_name():
 
 
 def test_round_trip_keeps_classes_subtypes_and_properties():
-    rdfs = _no_warnings(
-        OssieToRdfsConverter.convert_spec,
-        OssieOntologyModel.from_ossie_yaml(PEOPLE_OSSIE),
-        schema_id="https://example.org/people",
-    )
+    rdfs = _people_rdfs_text()
     back = _no_warnings(RdfsToOssieConverter().convert_to_spec, rdfs)
     assert {c.name for c in back.concepts} == {"Person", "Employee"}
     assert _concept(back, "Employee").extends == ["Person"]
