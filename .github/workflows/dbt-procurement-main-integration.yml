@@ -1,5 +1,5 @@
 # Fork-only, read-only upstream merge and native verification.
-name: Procurement dbt integration with December 21 upstream
+name: Procurement unified dbt Cube ontology qualification
 on:
   push:
     branches: [ci/dbt-current-main-20261222]
@@ -8,7 +8,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -83,6 +83,33 @@ jobs:
           fi
           git rev-parse HEAD HEAD^{tree} | tee integration-evidence/latest-tree.txt
           git submodule update --init ossie
+      - name: Combine the three fixed accepted candidates on one tree
+        id: unified
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD^{tree})" = e586b8636c52b8b42ad675591618de701426b226
+          git fetch --no-tags https://github.com/zljie/ossie-converters.git fc0a3c835874fdde8cb81019220264a32731b9a4 b4d014caa16377a1531ae2c2fd4d9211ff956dfb a3206f00b982668abaf484ad1b897566612f0709
+          git fetch --no-tags apache refs/pull/735/head
+          test "$(git rev-parse FETCH_HEAD)" = 33e3c5b1dbfe10abb16ce60e84e537eb89c22887
+          git show a3206f00b982668abaf484ad1b897566612f0709:qualification/verify_t5_roundtrips.py > /tmp/verify_t5_roundtrips.py
+          for target in fc0a3c835874fdde8cb81019220264a32731b9a4 33e3c5b1dbfe10abb16ce60e84e537eb89c22887 b4d014caa16377a1531ae2c2fd4d9211ff956dfb; do
+            if ! git merge --no-ff --no-edit "$target" 2>&1 | tee -a integration-evidence/unified-merge.log; then
+              git status --short | tee integration-evidence/unified-status.txt
+              git ls-files -u | tee integration-evidence/unified-stages.txt
+              git diff --cc > integration-evidence/unified-conflicts.diff
+              exit 1
+            fi
+          done
+          git diff --check fb84844e4a24c2db009b94573c3584e628661fc1 HEAD
+          git submodule update --init ossie
+          test "$(git -C ossie rev-parse HEAD)" = 7a4b0845ecfd11ffbbe1d23cc086398debf96a61
+          test "$(git hash-object cube/src/ossie_cube/_common.py)" = 42081abb659c36c5f2f904f817aa684d17b6df8b
+          git rev-parse HEAD HEAD^{tree} | tee integration-evidence/unified-tree.txt
+          git log -1 --format='%H %T %P' > integration-evidence/unified-parents.txt
+          git branch handoff/procurement-unified-20261222 HEAD
+          git bundle create integration-evidence/procurement-unified.bundle refs/heads/handoff/procurement-unified-20261222
+          git bundle verify integration-evidence/procurement-unified.bundle
+          sha256sum integration-evidence/procurement-unified.bundle > integration-evidence/unified-bundle-sha256.txt
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: zljie/OSI
@@ -109,21 +136,190 @@ jobs:
       - name: Original formal procurement through MetricFlow
         run: |
           .native-venv/bin/python dbt/native/procurement_query.py --source procurement-source/examples/procurement_fulfillment.semantic_model.yaml --core ossie --output integration-evidence/native
-      - name: Preserve exact tested history without remote writes
+      - name: Export exact model in both relation directions without editing generated Cube definitions
+        working-directory: cube
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          git -C ../procurement-source rev-parse HEAD
+          git -C ../ossie fetch origin 7a4b0845ecfd11ffbbe1d23cc086398debf96a61
+          git -C ../ossie checkout 7a4b0845ecfd11ffbbe1d23cc086398debf96a61
+          git -C ../ossie rev-parse HEAD
+          uv sync
+          uv run pytest -q
+          uv run python - <<'PY'
+          from pathlib import Path
+          import yaml, copy, hashlib
+          from ossie_cube import convert_ossie_to_cube
+          path=Path("../procurement-source/examples/procurement_fulfillment.semantic_model.yaml")
+          original=yaml.safe_load(path.read_text())
+          print("MODEL_SHA",hashlib.sha256(path.read_bytes()).hexdigest())
+          def no_metadata(value):
+              if isinstance(value,dict):return {k:no_metadata(v) for k,v in value.items() if k!='meta'}
+              if isinstance(value,list):return [no_metadata(v) for v in value]
+              return value
+          for direction in ["ManyToOne","OneToMany"]:
+              model=copy.deepcopy(original)
+              if direction=="OneToMany":
+                  rel=model["relationships"][0]
+                  rel["from"],rel["to"]=rel["to"],rel["from"]
+                  rel["from_columns"],rel["to_columns"]=rel["to_columns"],rel["from_columns"]
+                  rel["cardinality"]=direction
+              files,issues=convert_ossie_to_cube(yaml.safe_dump(model,sort_keys=False))
+              print("CUBE_ISSUES",direction,[str(i) for i in issues])
+              for metadata in ['original','stripped']:
+                  variant=direction+'_'+metadata
+                  root=Path('/tmp/procurement-cube')/variant
+                  root.mkdir(parents=True,exist_ok=True)
+                  for name,content in files.items():
+                      if metadata=='stripped':content=yaml.safe_dump(no_metadata(yaml.safe_load(content)),sort_keys=False)
+                      f=root/name
+                      f.parent.mkdir(parents=True,exist_ok=True)
+                      f.write_text(content)
+                      print('CUBE_EXPORTED',variant,name,content)
+                  (root/'cube.js').write_text('module.exports = {};\n')
+          PY
+      - name: Start ephemeral native Cube and PostgreSQL using recorded image digests
+        run: |
+          docker pull postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a
+          docker pull cubejs/cube@sha256:2374ec2c2cd805d99250ddd13b5757ba9a786926064d5cef7c5d880018555f24
+          docker image inspect postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a cubejs/cube@sha256:2374ec2c2cd805d99250ddd13b5757ba9a786926064d5cef7c5d880018555f24 --format '{{json .RepoDigests}}'
+          PG_IMAGE=$(docker image inspect postgres@sha256:ce81150802644ddfac1db4da9e63be6f2a3818aa6ee98a7a28838aeea65dc37a --format '{{.Id}}')
+          CUBE_IMAGE=$(docker image inspect cubejs/cube@sha256:2374ec2c2cd805d99250ddd13b5757ba9a786926064d5cef7c5d880018555f24 --format '{{.Id}}')
+          echo "CUBE_IMAGE=$CUBE_IMAGE" >> "$GITHUB_ENV"
+          docker network create procurement-test
+          docker run -d --network procurement-test --name procurement-db -e POSTGRES_PASSWORD=fixture-only -e POSTGRES_DB=procurement "$PG_IMAGE"
+          for i in $(seq 1 60); do docker exec procurement-db pg_isready -U postgres -d procurement && break; sleep 2; done
+          docker exec -i procurement-db psql -v ON_ERROR_STOP=1 -U postgres -d procurement <<'SQL'
+          CREATE SCHEMA procurement;
+          CREATE TABLE procurement.suppliers(supplier_id VARCHAR PRIMARY KEY,supplier_code VARCHAR UNIQUE,supplier_name VARCHAR);
+          INSERT INTO procurement.suppliers VALUES ('S01','V01','North Supply'),('S02','V02','South Supply');
+          CREATE TABLE procurement.order_lines(line_id VARCHAR PRIMARY KEY,supplier_code VARCHAR,status VARCHAR,planned_receipt_date DATE,item_code VARCHAR,ordered_qty INTEGER,accepted_qty INTEGER);
+          INSERT INTO procurement.order_lines VALUES
+          ('A','V01','confirmed','2026-11-01','M01',100,90),('B','V01','confirmed','2026-11-30','M01',50,55),
+          ('C','V01','received','2026-11-15','M01',20,0),('D','V02','confirmed','2026-11-15','M01',100,105),
+          ('E','V01','confirmed','2026-12-01','M01',10,15),('F','V01','confirmed','2026-10-31','M01',0,0),
+          ('G','V99','confirmed','2026-11-10','M01',10,5),('H',NULL,'confirmed','2026-11-10','M01',40,20);
+          SQL
+      - name: Execute actual Cube REST queries in both orientations
+        run: |
+          cat > /tmp/cube_check.py <<'PY'
+          import json, urllib.request, urllib.parse, urllib.error, time, hmac, hashlib, base64, math, sys
+          direction=sys.argv[1]
+          def enc(v):return base64.urlsafe_b64encode(v).decode().rstrip("=")
+          jwt=enc(b'{"alg":"HS256","typ":"JWT"}')+"."+enc(json.dumps({"exp":int(time.time())+3600}).encode())
+          jwt+="."+enc(hmac.new(b"fixture-only-secret",jwt.encode(),hashlib.sha256).digest())
+          def call(path,query=None,tries=40):
+              url="http://127.0.0.1:4000/cubejs-api/v1/"+path
+              if query is not None:url+="?"+urllib.parse.urlencode({"query":json.dumps(query)})
+              error=None
+              for i in range(tries):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={"Authorization":jwt}),timeout=15) as f:
+                          body=json.load(f)
+                      if body.get("error")=="Continue wait":
+                          time.sleep(2);continue
+                      if "error" in body:raise AssertionError(body)
+                      return body
+                  except urllib.error.HTTPError as e:
+                      error=e.read().decode();print("HTTP",e.code,error)
+                      if e.code==400:raise AssertionError(error)
+                  except (urllib.error.URLError,TimeoutError,ConnectionError) as e:
+                      error=str(e)
+                      print('CUBE_CONNECTION_RETRY',path,i,error)
+                  time.sleep(2)
+              raise RuntimeError(error)
+          meta=call("meta");print("CUBE_NATIVE_META",direction,json.dumps(meta))
+          cubes={c["name"]:c for c in meta["cubes"]}
+          view=cubes["procurement_fulfillment"]
+          def member(category,suffix):
+              items=[x["name"] for x in view[category] if x["name"].split(".")[-1]==suffix]
+              if not items:
+                  items=[x["name"] for x in view[category] if x["name"].split(".")[-1] in ("order_lines_"+suffix,"suppliers_"+suffix)]
+              assert len(items)==1,(category,suffix,items)
+              return items[0]
+          names=["eligible_lines","distinct_eligible_lines","accepted_units","ordered_units","fulfillment_pct"]
+          measures=[member("measures",n) for n in names]
+          supplier=member("dimensions","supplier_name")
+          date=member("dimensions","planned_receipt_date")
+          q={"measures":measures,"dimensions":[supplier],"timeDimensions":[{"dimension":date,"granularity":"month","dateRange":["2026-10-01","2026-12-31"]}],"timezone":"UTC"}
+          print("CUBE_NATIVE_QUERY",direction,json.dumps(q))
+          print("CUBE_NATIVE_SQL",direction,json.dumps(call('sql',q)))
+          rows=call("load",q)["data"]
+          print("CUBE_NATIVE_ROWS",direction,json.dumps(rows))
+          expected={("North Supply","2026-10"):(1,1,0,0,None),("North Supply","2026-11"):(2,2,145,150,100*145/150),("South Supply","2026-11"):(1,1,105,100,105),("North Supply","2026-12"):(1,1,15,10,150),(None,'2026-11'):(2,2,25,50,50)}
+          assert len(rows)==len(expected),rows
+          seen=set()
+          for row in rows:
+              k=(row[supplier],str(row[date+".month"])[:7]);seen.add(k)
+              exp=expected[k]
+              for name,target in zip(measures,exp):
+                  value=row[name]
+                  assert (value is None if target is None else value is not None and math.isclose(float(value),target,rel_tol=1e-8)),(k,name,value,target)
+          assert seen==set(expected)
+          filtered=json.loads(json.dumps(q))
+          filtered['filters']=[{'member':supplier,'operator':'equals','values':['North Supply']}]
+          filtered['timeDimensions'][0]['dateRange']=['2026-11-01','2026-11-30']
+          result=call('load',filtered)['data']
+          assert len(result)==1,result
+          for name,target in zip(measures,(2,2,145,150,100*145/150)):
+              assert math.isclose(float(result[0][name]),target,rel_tol=1e-8),(name,result,target)
+          print('CUBE_NATIVE_FILTER_PASS',direction,json.dumps(result))
+          q2={"dimensions":["order_lines.line_id","order_lines.needs_review"],"timezone":"UTC"}
+          flags=call("load",q2)["data"]
+          print("CUBE_NATIVE_FLAGS",direction,json.dumps(flags))
+          flagmap={r["order_lines.line_id"]:str(r["order_lines.needs_review"]).lower() for r in flags}
+          assert flagmap['A']=='false' and flagmap['B']=='true' and flagmap['D']=='false'
+          print("CUBE_NATIVE_PASS",direction)
+          PY
+          rc=0
+          for direction in ManyToOne_original OneToMany_original ManyToOne_stripped OneToMany_stripped; do
+            docker run -d --network procurement-test --name procurement-cube -p 127.0.0.1:4000:4000 -v "/tmp/procurement-cube/$direction:/cube/conf" -e CUBEJS_DEV_MODE=true -e CUBEJS_API_SECRET=fixture-only-secret -e CUBEJS_DB_TYPE=postgres -e CUBEJS_DB_HOST=procurement-db -e CUBEJS_DB_NAME=procurement -e CUBEJS_DB_USER=postgres -e CUBEJS_DB_PASS=fixture-only -e CUBEJS_SCHEMA_PATH=model "$CUBE_IMAGE"
+            docker inspect procurement-cube --format '{{json .State}}'
+            python /tmp/cube_check.py "$direction" || rc=1
+            docker logs --tail 100 procurement-cube
+            docker rm -f procurement-cube
+          done
+          exit "$rc"
+      - name: Test ten affected converter paths
+        shell: bash
+        run: |
+          mkdir -p integration-evidence/ontology/tests
+          failures=0
+          for package in ontology shacl linkml owl rdfs celonis nvidia orionbelt palantir relationalai; do
+            set +e
+            (cd "$package" && uv run --locked pytest -q -ra) > "integration-evidence/ontology/tests/$package.log" 2>&1
+            rc=$?
+            set -e
+            cat "integration-evidence/ontology/tests/$package.log"
+            printf '%s,%s\n' "$package" "$rc" >> integration-evidence/ontology/test-exit-codes.csv
+            if [ "$rc" -ne 0 ]; then failures=$((failures + 1)); fi
+          done
+          test "$failures" -eq 0
+      - name: Verify exact procurement round trips and official validation (unchanged legacy gate)
+        shell: bash
+        working-directory: owl
+        run: |
+          uv run --locked --with 'jsonschema==4.26.0' --with 'sqlglot==30.33.0' python \
+            "/tmp/verify_t5_roundtrips.py" \
+            --repo "$GITHUB_WORKSPACE" \
+            --fixtures "$GITHUB_WORKSPACE/procurement-source/examples" \
+            --output-dir "$GITHUB_WORKSPACE/integration-evidence/ontology/procurement" \
+            | tee "$GITHUB_WORKSPACE/integration-evidence/ontology/procurement.log"
+      - name: Check tested tree stayed fixed
         run: |
           set -euo pipefail
-          git branch handoff/dbt-procurement-integrated-20261222 HEAD
-          git bundle create integration-evidence/dbt-procurement-integrated.bundle refs/heads/handoff/dbt-procurement-integrated-20261222
-          git bundle verify integration-evidence/dbt-procurement-integrated.bundle
-          git bundle list-heads integration-evidence/dbt-procurement-integrated.bundle | tee integration-evidence/bundle-head.txt
-          sha256sum integration-evidence/dbt-procurement-integrated.bundle | tee integration-evidence/bundle-sha256.txt
-          git log -1 --format='%H %T %P' > integration-evidence/source-parents.txt
-          git ls-tree HEAD ossie > integration-evidence/core-gitlink.txt
-          printf '%s\n' 7a4b0845ecfd11ffbbe1d23cc086398debf96a61 > integration-evidence/qualified-core.txt
+          git rev-parse HEAD HEAD^{tree} | diff - integration-evidence/unified-tree.txt
+          git diff --exit-code
+          git diff --cached --exit-code
+      - name: Clean up isolated containers
+        if: always()
+        run: |
+          docker rm -f procurement-cube procurement-db || true
+          docker network rm procurement-test || true
       - name: Preserve exact results and integration blockers
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: dbt-20261222-integration-evidence
+          name: procurement-unified-20261222-evidence
           path: integration-evidence
           retention-days: 90
