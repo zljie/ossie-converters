@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: zljie/ossie-converters
-          ref: f6483b1452e352252cd28c01472da3e3c0fd6023
+          ref: b4d014caa16377a1531ae2c2fd4d9211ff956dfb
           path: candidate
           submodules: true
           persist-credentials: false
@@ -45,8 +45,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p evidence/tests
-          test "$(git -C candidate rev-parse HEAD)" = "f6483b1452e352252cd28c01472da3e3c0fd6023"
-          test "$(git -C candidate rev-parse HEAD^{tree})" = "60c4e9438e7a91d90279dabdc4e4bde5f0abe48d"
+          test "$(git -C candidate rev-parse HEAD)" = "b4d014caa16377a1531ae2c2fd4d9211ff956dfb"
+          test "$(git -C candidate rev-parse HEAD^{tree})" = "5ded696c3b1812284831270a56df01edd887d2f2"
           test "$(git -C candidate/ossie rev-parse HEAD)" = "7a4b0845ecfd11ffbbe1d23cc086398debf96a61"
           test -z "$(git -C candidate status --porcelain)"
           git -C candidate show -s --format=fuller > evidence/identity.txt
