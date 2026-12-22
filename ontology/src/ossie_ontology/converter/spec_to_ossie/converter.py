@@ -514,7 +514,9 @@ def _check_field_datatype(field: DatasetField, expected_type: Concept | None) ->
     feed several value types. What is checked is the field's own `datatype`
     against the builtin *expected_type* bottoms out in: an `Integer` column
     can key a `StoreNr` that extends `Integer`, a `String` one cannot. A
-    `DateTimeTz` column counts as `DateTime`, the builtin it is read as. Nothing
+    `DateTimeTz` column counts as `DateTime`, the builtin it is read as. A read
+    mapping can widen Integer to Decimal exactly, but not narrow or approximate.
+    Nothing
     is checked when the field declares no datatype (or `Opaque`), or when the
     expected type does not reduce to a single builtin.
     """
@@ -522,6 +524,9 @@ def _check_field_datatype(field: DatasetField, expected_type: Concept | None) ->
         return
     root = expected_type.primitive_root
     if root is None or root.name == "Any" or root.name == field.datatype.builtin_name:
+        return
+    # A read mapping may widen exact Integer values to Decimal without retyping its source.
+    if field.datatype is DataType.INTEGER and root.name == "Decimal":
         return
     owner = f"{field.dataset.name}." if field.dataset is not None else ""
     via = f", which extends '{root.name}'" if root is not expected_type else ""

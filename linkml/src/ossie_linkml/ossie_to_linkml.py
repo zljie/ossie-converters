@@ -32,6 +32,7 @@ import ohi_linkml
 from ossie.models import OssieOntologyModel
 from ossie_ontology.converter.ossie_to_spec.converter import OssieToSpecConverter
 from ossie_ontology.model import OssieOntology
+from ossie_ontology.vendor.native_losses import rdf_roundtrip_loss_messages
 
 
 class OssieToLinkmlConverter:
@@ -88,4 +89,9 @@ class OssieToLinkmlConverter:
         # One line per kind of thing LinkML has no place for, e.g. `derived_by`.
         for warning in result["warnings"]:
             warnings.warn(warning, UserWarning, stacklevel=3)
+        with ohi_linkml.load_string(result["schema"]) as projected_schema:
+            projected = OssieOntologyModel.from_ossie_yaml(projected_schema.ossie(
+                pruning_mode="schema", format="yaml", ossie_version="v0_3_0_dev0_2"))
+        for message in rdf_roundtrip_loss_messages(spec, projected):
+            warnings.warn(f"LinkML projection: {message}", UserWarning, stacklevel=3)
         return result["schema"]

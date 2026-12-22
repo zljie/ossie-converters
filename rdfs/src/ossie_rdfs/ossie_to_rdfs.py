@@ -36,6 +36,7 @@ import ohi_linkml
 from ossie.models import OssieOntologyModel
 from ossie_ontology.converter.ossie_to_spec.converter import OssieToSpecConverter
 from ossie_ontology.model import OssieOntology
+from ossie_ontology.vendor.native_losses import rdf_roundtrip_loss_messages
 from ossie_ontology.parser import OssieParser
 
 
@@ -49,7 +50,7 @@ class OssieToRdfsConverter:
     type is not in the output: a relationship to it gets the XSD datatype it
     is built on as its range.
 
-    The conversion has two steps, and only losses in the first are reported.
+    The conversion reports declaration changes in both the LinkML projection and RDFS round trip.
     Ossie -> LinkML drops datasets, join paths and metrics
     (`ontology_mappings`), `derived_by` rules and expressions LinkML cannot
     express, and reports each kind with `warnings.warn` (one `UserWarning`).
@@ -122,4 +123,14 @@ class OssieToRdfsConverter:
             # One line per kind of thing LinkML has no place for, e.g. `derived_by`.
             for warning in schema.not_imported["warnings"]:
                 warnings.warn(warning, UserWarning, stacklevel=3)
-            return schema.rdfs(format=output_format)
+            result = schema.rdfs(format=output_format)
+            projected = OssieOntologyModel.from_ossie_yaml(schema.ossie(
+                pruning_mode="schema", format="yaml", ossie_version="v0_3_0_dev0_2"))
+            for message in rdf_roundtrip_loss_messages(spec, projected):
+                warnings.warn(f"LinkML projection: {message}", UserWarning, stacklevel=3)
+            with ohi_linkml.load_owl(result, config={"name": spec.name}) as returned:
+                after = OssieOntologyModel.from_ossie_yaml(returned.ossie(
+                    pruning_mode="schema", format="yaml", ossie_version="v0_3_0_dev0_2"))
+            for message in rdf_roundtrip_loss_messages(projected, after):
+                warnings.warn(f"RDFS round trip: {message}", UserWarning, stacklevel=3)
+            return result
