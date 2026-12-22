@@ -1,4 +1,4 @@
-name: Native Cube procurement verification
+name: Native Cube procurement verification (2026-12-22 current pin)
 on:
   push:
     branches: [ci/native-cube-procurement-20261214]
@@ -11,7 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: fc0a3c835874fdde8cb81019220264a32731b9a4
+          ref: fb84844e4a24c2db009b94573c3584e628661fc1
+          fetch-depth: 0
           submodules: true
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -26,13 +27,30 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
         with:
           version: '0.12.19'
+      - name: Integrate fixed current main, verified Cube candidate, and community source guard
+        run: |
+          set -euxo pipefail
+          test "$(git rev-parse HEAD)" = fb84844e4a24c2db009b94573c3584e628661fc1
+          git config user.name "OSSIE procurement verification"
+          git config user.email "ossie-verification@example.invalid"
+          git fetch --no-tags https://github.com/zljie/ossie-converters.git refs/heads/fix/cube-procurement-agg-20261214
+          test "$(git rev-parse FETCH_HEAD)" = fc0a3c835874fdde8cb81019220264a32731b9a4
+          git fetch --no-tags https://github.com/apache/ossie-converters.git refs/pull/735/head
+          test "$(git rev-parse FETCH_HEAD)" = 33e3c5b1dbfe10abb16ce60e84e537eb89c22887
+          git merge --no-ff --no-edit fc0a3c835874fdde8cb81019220264a32731b9a4
+          git merge --no-ff --no-edit 33e3c5b1dbfe10abb16ce60e84e537eb89c22887
+          git rev-parse HEAD HEAD^{tree}
+          git status --short
+          test "$(git hash-object cube/src/ossie_cube/_common.py)" = 42081abb659c36c5f2f904f817aa684d17b6df8b
+          git submodule update --init ossie
+          test "$(git -C ossie rev-parse HEAD)" = 7a4b0845ecfd11ffbbe1d23cc086398debf96a61
       - name: Export exact model in both relation directions without editing generated Cube definitions
         working-directory: cube
         run: |
           git rev-parse HEAD HEAD^{tree}
           git -C ../procurement-source rev-parse HEAD
-          git -C ../ossie fetch origin 753db348f3f1c574433d031fc0b70d32e020066b
-          git -C ../ossie checkout 753db348f3f1c574433d031fc0b70d32e020066b
+          git -C ../ossie fetch origin 7a4b0845ecfd11ffbbe1d23cc086398debf96a61
+          git -C ../ossie checkout 7a4b0845ecfd11ffbbe1d23cc086398debf96a61
           git -C ../ossie rev-parse HEAD
           uv sync
           uv run pytest -q
