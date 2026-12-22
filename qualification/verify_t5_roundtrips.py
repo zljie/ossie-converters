@@ -34,7 +34,6 @@ import yaml
 from ossie.models import OssieOntologyModel, OssieSemanticModel, OssieMappingDocument, OssieOntologyMapping
 from ossie_ontology.converter.ossie_to_spec.converter import OssieToSpecConverter
 from ossie_ontology.converter.spec_to_ossie.converter import SpecToOssieConverter
-from ossie_ontology.vendor.linkml import to_linkml_json, from_linkml_json
 from ossie_linkml import OssieToLinkmlConverter, LinkmlToOssieConverter
 from ossie_owl import OssieToOwlConverter, OwlToOssieConverter
 from ossie_rdfs import OssieToRdfsConverter, RdfsToOssieConverter
@@ -162,11 +161,13 @@ for name, source in (("ontology", ontology), ("explicit_embedded_mapping", embed
 
 # Boundary-only comparison must retain full mappings before the native library
 # reports that the destination language has nowhere to represent them.
-boundary = from_linkml_json(to_linkml_json(embedded.to_ossie_json()))
+boundary = OssieOntologyModel.from_ossie_yaml(embedded.to_ossie_yaml())
+report["boundary_adapter"] = "upstream removed legacy vendor.linkml adapter; exact YAML serialization supplied to native API"
 report["boundary_mapping_preservation"] = boundary == embedded and boundary.ontology_mappings == embedded.ontology_mappings
 
-with ohi_linkml.load_ossie(to_linkml_json(embedded.to_ossie_json()), schema_id="https://example.org/procurement") as projected_schema:
-    projected = from_linkml_json(projected_schema.ossie(pruning_mode="schema", format="json"))
+with ohi_linkml.load_ossie(embedded.to_ossie_yaml(), schema_id="https://example.org/procurement") as projected_schema:
+    projected = OssieOntologyModel.from_ossie_yaml(projected_schema.ossie(pruning_mode="schema", format="yaml", ossie_version="v0_3_0_dev0_2"))
+report["projected_relationships"] = relationships(projected)
 projected_iris = relation_iris(projected)
 
 for name, exporter, importer in (
